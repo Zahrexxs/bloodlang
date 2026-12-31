@@ -1,0 +1,237 @@
+/// Pure-logic and headless layout/input tests for Blood Gallery.
+namespace gallery
+
+fn settle(mut scene: ui.Scene<Msg>, state: State) {
+    let shell = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = scene.step_with(state, mut shell, ui.OutlineText {}, draw)
+}
+
+fn center(r: ui.Rect) -> (f32, f32) {
+    (r.x + r.w * 0.5, r.y + r.h * 0.5)
+}
+
+fn click(mut scene: ui.Scene<Msg>, mut state: State, r: ui.Rect) {
+    let (x, y) = center(r)
+    scene.input_with(mut state, .Down { x, y }, draw, on)
+    scene.input_with(mut state, .Up { x, y }, draw, on)
+    settle(mut scene, state)
+}
+
+test "catalogue filters keep order and counts per category" {
+    assert visible_count(0u64) == 6u64
+    assert visible_count(1u64) == 2u64
+    assert visible_count(2u64) == 2u64
+    assert visible_count(3u64) == 2u64
+    assert first_visible(0u64) == 0u64
+    assert first_visible(1u64) == 0u64
+    assert first_visible(2u64) == 1u64
+    assert first_visible(3u64) == 3u64
+    // Waves (filter 1) holds works 0 and 2; navigation wraps both ways.
+    assert next_visible(0u64, 1u64, true) == 2u64
+    assert next_visible(2u64, 1u64, true) == 0u64
+    assert next_visible(0u64, 1u64, false) == 2u64
+    // Geometry (filter 2) holds works 1 and 4.
+    assert next_visible(1u64, 2u64, true) == 4u64
+    assert next_visible(4u64, 2u64, true) == 1u64
+    assert next_visible(1u64, 2u64, false) == 4u64
+    // Minimal (filter 3) holds works 3 and 5.
+    assert next_visible(3u64, 3u64, true) == 5u64
+    assert next_visible(5u64, 3u64, false) == 3u64
+    // All (filter 0) walks every slot in order.
+    assert next_visible(5u64, 0u64, true) == 0u64
+    assert next_visible(0u64, 0u64, false) == 5u64
+}
+
+test "like counter sums the liked slots" {
+    assert liked_count([false, false, false, false, false, false]) == 0u64
+    assert liked_count([true, false, true, false, false, false]) == 2u64
+    assert liked_count([true, true, true, true, true, true]) == 6u64
+}
+
+test "gallery renders stage, featured art and every collection item" {
+    let state = State {}
+    let scene = ui.Scene.open<Msg>(64u64, W, H)
+    scene.prefer(.Instant)
+    settle(mut scene, state)
+
+    let root = ui.key("root")
+    let main = root.child("main")
+    let stage = main.child("stage")
+    let art = stage.child("art")
+    let collection = main.child("collection")
+    let .Some(stage_rect) = scene.rect_of(stage) else { assert false; return }
+    let .Some(side_rect) = scene.rect_of(collection) else { assert false; return }
+    let .Some(art_rect) = scene.rect_of(art) else { assert false; return }
+    assert stage_rect.w > 400.0 && stage_rect.h > 400.0
+    assert std.f32.abs(side_rect.w - 292.0) < 0.01
+    // The featured canvas keeps its authored 600 x 300 logical size.
+    assert std.f32.abs(art_rect.w - 600.0) < 0.01
+    assert std.f32.abs(art_rect.h - 300.0) < 0.01
+    // Stage sits left of the collection with a 16 pt gap.
+    assert std.f32.abs((stage_rect.x + stage_rect.w + 16.0) - side_rect.x) < 0.01
+
+    for i in 0..COUNT {
+        let id = collection.child("item${i}")
+        assert scene.rect_of(id) is .Some { .. }
+    }
+    assert scene.rect_of(collection.child("item6")) is .None
+    assert scene.rect_of(stage.child("actions").child("like")) is .Some { .. }
+    assert scene.rect_of(root.child("footer").child("status")) is .Some { .. }
+}
+
+test "filtering hides other categories and reselects the first visible work" {
+    let state = State {}
+    let scene = ui.Scene.open<Msg>(64u64, W, H)
+    scene.prefer(.Instant)
+    settle(mut scene, state)
+
+    ui.dispatch_with(mut scene, mut state, .Filter(2u64), draw, on)
+    settle(mut scene, state)
+    assert state.filter == 2u64
+    assert state.selected == 1u64
+    let collection = ui.key("root").child("main").child("collection")
+    assert scene.rect_of(collection.child("item1")) is .Some { .. }
+    assert scene.rect_of(collection.child("item4")) is .Some { .. }
+    assert scene.rect_of(collection.child("item0")) is .None
+    assert scene.rect_of(collection.child("item2")) is .None
+    assert scene.rect_of(collection.child("item3")) is .None
+    assert scene.rect_of(collection.child("item5")) is .None
+
+    // Tabs wrap through filters without leaving a hidden selection behind.
+    ui.dispatch_with(mut scene, mut state, .Filter(3u64), draw, on)
+    settle(mut scene, state)
+    assert state.selected == 3u64
+    assert scene.rect_of(collection.child("item3")) is .Some { .. }
+    assert scene.rect_of(collection.child("item5")) is .Some { .. }
+    assert scene.rect_of(collection.child("item4")) is .None
+
+    // Selecting a hidden work by message is refused.
+    ui.dispatch_with(mut scene, mut state, .Select(0u64), draw, on)
+    assert state.selected == 3u64
+
+    // Out-of-range filter falls back to All.
+    ui.dispatch_with(mut scene, mut state, .Filter(9u64), draw, on)
+    settle(mut scene, state)
+    assert state.filter == 0u64
+    assert state.selected == 3u64
+    assert scene.rect_of(collection.child("item0")) is .Some { .. }
+}
+
+test "next and prev skip works hidden by the active filter" {
+    let state = State { filter: 2u64, selected: 1u64 }
+    let scene = ui.Scene.open<Msg>(64u64, W, H)
+    scene.prefer(.Instant)
+    settle(mut scene, state)
+
+    ui.dispatch_with(mut scene, mut state, .Next, draw, on)
+    assert state.selected == 4u64
+    ui.dispatch_with(mut scene, mut state, .Next, draw, on)
+    assert state.selected == 1u64
+    ui.dispatch_with(mut scene, mut state, .Prev, draw, on)
+    assert state.selected == 4u64
+}
+
+test "like toggle updates state and button/status wiring" {
+    let state = State {}
+    let scene = ui.Scene.open<Msg>(64u64, W, H)
+    scene.prefer(.Instant)
+    settle(mut scene, state)
+
+    let like = ui.key("root").child("main").child("stage").child("actions").child("like")
+    let .Some(like_rect) = scene.rect_of(like) else { assert false; return }
+    click(mut scene, mut state, like_rect)
+    assert state.liked[0]
+    assert liked_count(state.liked) == 1u64
+
+    // Keyboard shortcut L toggles the featured work too.
+    scene.input_with(mut state, .Key { key: ui.KeyIn.Char { ch: 'l' } }, draw, on)
+    settle(mut scene, state)
+    assert !state.liked[0]
+    assert liked_count(state.liked) == 0u64
+
+    // Dispatched .Like only affects valid slots.
+    ui.dispatch_with(mut scene, mut state, .Like(5u64), draw, on)
+    ui.dispatch_with(mut scene, mut state, .Like(99u64), draw, on)
+    settle(mut scene, state)
+    assert state.liked[5]
+    assert !state.liked[0]
+}
+
+test "clicking a collection row selects it, and keyboard shortcuts drive the app" {
+    let state = State {}
+    let scene = ui.Scene.open<Msg>(64u64, W, H)
+    scene.prefer(.Instant)
+    settle(mut scene, state)
+
+    let collection = ui.key("root").child("main").child("collection")
+    let .Some(row4) = scene.rect_of(collection.child("item4")) else { assert false; return }
+    click(mut scene, mut state, row4)
+    assert state.selected == 4u64
+
+    // Number keys pick category tabs 1-4: 2 = Waves, 1 = All, 3 = Geometry, 4 = Minimal.
+    scene.input_with(mut state, .Key { key: ui.KeyIn.Char { ch: '2' } }, draw, on)
+    settle(mut scene, state)
+    assert state.filter == 1u64
+    assert state.selected == 0u64
+    scene.input_with(mut state, .Key { key: ui.KeyIn.Char { ch: '1' } }, draw, on)
+    settle(mut scene, state)
+    assert state.filter == 0u64
+    assert state.selected == 0u64
+
+    // Arrow keys move the selection through the visible list (All: 0 -> 1 -> 0).
+    scene.input_with(mut state, .Key { key: ui.KeyIn.Right }, draw, on)
+    settle(mut scene, state)
+    assert state.selected == 1u64
+    scene.input_with(mut state, .Key { key: ui.KeyIn.Left }, draw, on)
+    settle(mut scene, state)
+    assert state.selected == 0u64
+
+    scene.input_with(mut state, .Key { key: ui.KeyIn.Char { ch: '3' } }, draw, on)
+    settle(mut scene, state)
+    assert state.filter == 2u64
+    assert state.selected == 1u64
+    scene.input_with(mut state, .Key { key: ui.KeyIn.Char { ch: '4' } }, draw, on)
+    settle(mut scene, state)
+    assert state.filter == 3u64
+    assert state.selected == 3u64
+
+    // T switches to the light palette; state stays consistent.
+    scene.input_with(mut state, .Key { key: ui.KeyIn.Char { ch: 't' } }, draw, on)
+    settle(mut scene, state)
+    assert !state.dark
+    ui.dispatch_with(mut scene, mut state, .ToggleTheme, draw, on)
+    assert state.dark
+}
+
+test "light and dark palettes both render every artwork at the viewport size" {
+    let scene = ui.Scene.open<Msg>(64u64, W, H)
+    scene.prefer(.Instant)
+    for dark in [true, false] {
+        for i in 0..COUNT {
+            let state = State { selected: i, dark: dark }
+            settle(mut scene, state)
+            let art = ui.key("root").child("main").child("stage").child("art")
+            let .Some(r) = scene.rect_of(art) else { assert false; return }
+            assert r.w == 600.0 && r.h == 300.0
+            assert scene.rect_of(ui.key("root").child("main").child("collection").child("item${i}")) is .Some { .. }
+        }
+    }
+}
+
+test "compact window keeps header, stage and collection on screen" {
+    let state = State {}
+    let scene = ui.Scene.open<Msg>(64u64, 760.0, 560.0)
+    scene.prefer(.Instant)
+    settle(mut scene, state)
+    let root = ui.key("root")
+    let .Some(root_rect) = scene.rect_of(root) else { assert false; return }
+    assert std.f32.abs(root_rect.w - 760.0) < 0.01
+    assert std.f32.abs(root_rect.h - 560.0) < 0.01
+    let .Some(stage_rect) = scene.rect_of(root.child("main").child("stage")) else { assert false; return }
+    let .Some(side_rect) = scene.rect_of(root.child("main").child("collection")) else { assert false; return }
+    assert stage_rect.x >= root_rect.x
+    assert stage_rect.x + stage_rect.w <= side_rect.x
+    assert side_rect.x + side_rect.w <= root_rect.x + root_rect.w + 0.01
+    // Stage still has room for its 600 pt canvas in this window.
+    assert stage_rect.w >= 400.0
+}

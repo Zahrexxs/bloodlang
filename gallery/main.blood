@@ -1,0 +1,419 @@
+/// Blood Gallery: a native GPU-rendered desktop app drawn with `ui` and `ui.canvas`.
+/// Six generative artworks, four filters, likes, keyboard shortcuts and a light/dark shell.
+namespace gallery
+
+pub const W: f32 = 1000.0
+pub const H: f32 = 680.0
+pub const COUNT: u64 = 6u64
+
+priv const TAU: f32 = 6.2831855
+
+@derive(Copy, Eq) pub enum Msg {
+    Select(u64)
+    Like(u64)
+    ToggleLike
+    Filter(u64)
+    ToggleTheme
+    Next
+    Prev
+    Quit
+}
+
+@derive(Copy) pub struct State {
+    pub selected: u64 = 0
+    pub filter: u64 = 0
+    pub dark: bool = true
+    pub liked: [bool; 6] = [false, false, false, false, false, false]
+}
+
+pub const FILTER_LABELS: [str; 4] = ["All", "Waves", "Geometry", "Minimal"]
+pub const TITLES: [str; 6] = ["Aurora Bias", "Signal Loom", "Tidal Ring", "Quiet Orbit", "Prism Fold", "Ember Field"]
+pub const MEDIA: [str; 6] = ["five ribbons", "line lattice", "concentric arcs", "rings and dots", "gradient facets", "layered peaks"]
+pub const TAGS: [str; 6] = ["Waves", "Geometry", "Waves", "Minimal", "Geometry", "Minimal"]
+pub const CATS: [u64; 6] = [1u64, 2u64, 1u64, 3u64, 2u64, 3u64]
+pub const BLURBS: [str; 6] = [
+    "Five spectral ribbons sweep across an indigo field, a small sun keeping watch.",
+    "A woven lattice of cyan and amber diagonals folds around three bright facets.",
+    "Concentric swells break around a warm core, every arc cut on a different beat.",
+    "A quiet amber sun and three patient orbits, with a few small stars for company.",
+    "Hard-edged planes split light into coral, amber and violet with a bright seam.",
+    "A low horizon of glowing peaks under one amber moon and four cold stars.",
+]
+
+/// Order-preserving filter helpers, shared with the headless UI tests.
+pub fn visible(i: u64, filter: u64) -> bool {
+    if filter == 0u64 { i < COUNT } else if i < COUNT { CATS[i] == filter } else { false }
+}
+
+pub fn visible_count(filter: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..COUNT {
+        if visible(i, filter) { n += 1 }
+    }
+    n
+}
+
+pub fn first_visible(filter: u64) -> u64 {
+    for i in 0..COUNT {
+        if visible(i, filter) { return i }
+    }
+    0u64
+}
+
+pub fn next_visible(start: u64, filter: u64, forward: bool) -> u64 {
+    for k in 1..=COUNT {
+        let ix = if forward { (start + k) % COUNT } else { (start + COUNT - k) % COUNT }
+        if visible(ix, filter) { return ix }
+    }
+    start
+}
+
+pub fn liked_count(liked: [bool; 6]) -> u64 {
+    let n: u64 = 0
+    for ok in liked { if ok { n += 1 } }
+    n
+}
+
+/// Artwork catalogue: every piece is a pure function of the canvas context.
+fn col(r: u8, g: u8, b: u8) -> ui.Color { ui.Color.srgb(r, g, b, 1.0) }
+fn tint(c: ui.Color, a: f32) -> ui.Color { ui.Color.with_alpha(c, a) }
+fn paper() -> ui.Color { col(245, 247, 252) }
+fn cyan() -> ui.Color { col(104, 205, 255) }
+fn violet() -> ui.Color { col(154, 126, 255) }
+fn coral() -> ui.Color { col(255, 122, 112) }
+fn amber() -> ui.Color { col(255, 199, 104) }
+fn mint() -> ui.Color { col(114, 231, 184) }
+fn pink() -> ui.Color { col(255, 134, 196) }
+
+fn pt(x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(x, y) }
+
+fn stroke(ink: ui.Color, w: f32) -> ui.canvas.StrokeStyle {
+    ui.canvas.StrokeStyle { width: w, ink: ink, caps: ui.CAP_ROUND }
+}
+
+fn wash(mut c: ui.canvas.Ctx, a: ui.Color, b: ui.Color, d: ui.Color) {
+    c.tri(pt(0.0, 0.0), pt(600.0, 0.0), pt(600.0, 300.0), a, b, d, 0u32)
+    c.tri(pt(0.0, 0.0), pt(600.0, 300.0), pt(0.0, 300.0), a, d, d, 0u32)
+}
+
+fn art_aurora(mut c: ui.canvas.Ctx) {
+    wash(mut c, col(9, 14, 34), col(38, 22, 78), col(10, 22, 48))
+    c.arc(pt(486.0, 76.0), 28.0, 0.0, TAU, stroke(tint(amber(), 0.9), 3.0))
+    c.quad_bezier(pt(20.0, 218.0), pt(210.0, 28.0), pt(586.0, 140.0), stroke(tint(cyan(), 0.9), 22.0))
+    c.quad_bezier(pt(16.0, 252.0), pt(300.0, 96.0), pt(586.0, 186.0), stroke(tint(mint(), 0.85), 8.0))
+    c.quad_bezier(pt(20.0, 110.0), pt(250.0, 268.0), pt(586.0, 70.0), stroke(tint(violet(), 0.8), 26.0))
+    c.quad_bezier(pt(20.0, 74.0), pt(330.0, 10.0), pt(586.0, 122.0), stroke(tint(pink(), 0.9), 4.0))
+    c.quad_bezier(pt(20.0, 272.0), pt(360.0, 216.0), pt(586.0, 254.0), stroke(tint(amber(), 0.9), 3.0))
+}
+
+fn art_loom(mut c: ui.canvas.Ctx) {
+    wash(mut c, col(8, 18, 30), col(12, 34, 52), col(7, 14, 28))
+    for i in 0..13u64 {
+        let x = 24.0 + i.to_f32() * 46.0
+        let sway: f32 = if i % 2 == 0 { 56.0 } else { -38.0 }
+        let ink = if i % 2 == 0 { tint(cyan(), 0.55) } else { tint(amber(), 0.5) }
+        c.line(pt(x, 18.0), pt(x + sway, 282.0), stroke(ink, 2.0))
+    }
+    for j in 0..5u64 {
+        let y = 64.0 + j.to_f32() * 46.0
+        c.line(pt(18.0, y), pt(582.0, y + 22.0), stroke(tint(violet(), 0.45), 1.5))
+    }
+    c.tri_solid(pt(432.0, 36.0), pt(566.0, 36.0), pt(499.0, 136.0), tint(amber(), 0.92), 0u32)
+    c.tri_solid(pt(56.0, 246.0), pt(162.0, 196.0), pt(118.0, 282.0), tint(coral(), 0.9), 0u32)
+    c.arc(pt(300.0, 150.0), 78.0, -0.5, 2.4, stroke(tint(mint(), 0.9), 4.0))
+}
+
+fn art_tidal(mut c: ui.canvas.Ctx) {
+    wash(mut c, col(8, 16, 38), col(18, 42, 74), col(12, 12, 34))
+    let m = pt(300.0, 150.0)
+    c.ring(m, 132.0, 0.0, TAU, 1.0, stroke(tint(cyan(), 0.25), 1.5))
+    c.ring(m, 106.0, 0.0, TAU, 1.0, stroke(tint(cyan(), 0.45), 3.0))
+    c.arc(m, 82.0, -0.9, 2.6, stroke(tint(mint(), 0.95), 10.0))
+    c.arc(m, 82.0, 2.9, 5.3, stroke(tint(violet(), 0.55), 4.0))
+    c.arc(m, 58.0, 0.4, 4.4, stroke(tint(pink(), 0.9), 6.0))
+    c.arc(m, 34.0, -2.0, 3.6, stroke(tint(amber(), 0.95), 8.0))
+    c.arc(m, 14.0, 0.0, TAU, stroke(tint(amber(), 1.0), 20.0))
+    c.line(pt(30.0, 150.0), pt(570.0, 150.0), stroke(tint(paper(), 0.10), 1.0))
+}
+
+fn art_orbit(mut c: ui.canvas.Ctx) {
+    wash(mut c, col(10, 11, 24), col(26, 18, 46), col(8, 12, 24))
+    let m = pt(300.0, 150.0)
+    c.ring(m, 62.0, 0.0, TAU, 1.0, stroke(tint(paper(), 0.22), 1.2))
+    c.ring(m, 104.0, 0.0, TAU, 1.0, stroke(tint(paper(), 0.18), 1.2))
+    c.ring(m, 146.0, 0.0, TAU, 1.0, stroke(tint(paper(), 0.14), 1.2))
+    c.arc(m, 26.0, 0.0, TAU, stroke(tint(amber(), 0.98), 34.0))
+    c.arc(m, 62.0, 0.35, 0.46, stroke(tint(cyan(), 1.0), 12.0))
+    c.arc(m, 104.0, 3.65, 3.78, stroke(tint(coral(), 1.0), 16.0))
+    c.arc(m, 146.0, 1.80, 1.90, stroke(tint(mint(), 1.0), 12.0))
+    c.arc(m, 173.0, 4.8, 5.6, stroke(tint(violet(), 0.8), 3.0))
+    c.arc(pt(70.0, 54.0), 2.0, 0.0, TAU, stroke(tint(paper(), 0.8), 3.0))
+    c.arc(pt(530.0, 232.0), 2.0, 0.0, TAU, stroke(tint(cyan(), 0.8), 3.0))
+    c.arc(pt(120.0, 240.0), 1.5, 0.0, TAU, stroke(tint(pink(), 0.8), 3.0))
+}
+
+fn art_prism(mut c: ui.canvas.Ctx) {
+    wash(mut c, col(18, 10, 26), col(36, 14, 36), col(10, 14, 30))
+    c.tri(pt(36.0, 268.0), pt(176.0, 42.0), pt(332.0, 268.0), tint(coral(), 0.82), tint(amber(), 0.85), tint(violet(), 0.72), 0u32)
+    c.tri(pt(176.0, 42.0), pt(332.0, 268.0), pt(462.0, 74.0), tint(amber(), 0.92), tint(violet(), 0.75), tint(pink(), 0.85), 0u32)
+    c.tri(pt(332.0, 268.0), pt(462.0, 74.0), pt(566.0, 268.0), tint(violet(), 0.7), tint(pink(), 0.9), tint(cyan(), 0.65), 0u32)
+    c.tri(pt(332.0, 268.0), pt(396.0, 162.0), pt(462.0, 74.0), tint(paper(), 0.16), tint(amber(), 0.4), tint(pink(), 0.3), 0u32)
+    c.line(pt(176.0, 42.0), pt(332.0, 268.0), stroke(tint(paper(), 0.5), 1.5))
+    c.line(pt(462.0, 74.0), pt(332.0, 268.0), stroke(tint(paper(), 0.5), 1.5))
+    c.line(pt(396.0, 162.0), pt(332.0, 268.0), stroke(tint(paper(), 0.35), 1.5))
+    c.arc(pt(486.0, 84.0), 34.0, 3.5, 5.4, stroke(tint(paper(), 0.7), 2.0))
+    c.line(pt(40.0, 282.0), pt(566.0, 282.0), stroke(tint(paper(), 0.25), 1.0))
+}
+
+fn art_ember(mut c: ui.canvas.Ctx) {
+    wash(mut c, col(16, 10, 22), col(48, 18, 32), col(10, 10, 20))
+    c.arc(pt(452.0, 82.0), 24.0, 0.0, TAU, stroke(tint(amber(), 0.95), 30.0))
+    c.arc(pt(452.0, 82.0), 40.0, 0.0, TAU, stroke(tint(amber(), 0.28), 2.0))
+    c.tri(pt(0.0, 292.0), pt(152.0, 148.0), pt(318.0, 292.0), tint(violet(), 0.75), tint(pink(), 0.6), tint(violet(), 0.45), 0u32)
+    c.tri(pt(126.0, 292.0), pt(300.0, 104.0), pt(486.0, 292.0), tint(coral(), 0.92), tint(amber(), 0.9), tint(coral(), 0.42), 0u32)
+    c.tri(pt(350.0, 292.0), pt(516.0, 168.0), pt(600.0, 292.0), tint(amber(), 0.95), tint(coral(), 0.8), tint(coral(), 0.55), 0u32)
+    c.arc(pt(88.0, 58.0), 2.0, 0.0, TAU, stroke(tint(paper(), 0.85), 3.0))
+    c.arc(pt(214.0, 40.0), 1.5, 0.0, TAU, stroke(tint(cyan(), 0.8), 3.0))
+    c.arc(pt(322.0, 70.0), 2.0, 0.0, TAU, stroke(tint(pink(), 0.85), 3.0))
+    c.arc(pt(548.0, 54.0), 1.5, 0.0, TAU, stroke(tint(paper(), 0.7), 3.0))
+    c.line(pt(24.0, 292.0), pt(576.0, 292.0), stroke(tint(paper(), 0.25), 1.0))
+}
+
+fn paint_art(which: u64, mut c: ui.canvas.Ctx) {
+    if which == 0u64 { art_aurora(mut c) }
+    else if which == 1u64 { art_loom(mut c) }
+    else if which == 2u64 { art_tidal(mut c) }
+    else if which == 3u64 { art_orbit(mut c) }
+    else if which == 4u64 { art_prism(mut c) }
+    else { art_ember(mut c) }
+}
+
+fn thumb_bg(which: u64) -> ui.Color {
+    if which == 0u64 { col(12, 16, 40) }
+    else if which == 1u64 { col(8, 24, 36) }
+    else if which == 2u64 { col(10, 22, 46) }
+    else if which == 3u64 { col(12, 12, 28) }
+    else if which == 4u64 { col(24, 12, 30) }
+    else { col(22, 12, 24) }
+}
+
+fn paint_thumb(which: u64, mut c: ui.canvas.Ctx) {
+    if which == 0u64 {
+        c.quad_bezier(pt(2.0, 30.0), pt(24.0, 4.0), pt(66.0, 20.0), stroke(tint(cyan(), 0.9), 4.0))
+        c.quad_bezier(pt(2.0, 36.0), pt(32.0, 22.0), pt(66.0, 32.0), stroke(tint(mint(), 0.8), 2.0))
+        c.quad_bezier(pt(4.0, 18.0), pt(28.0, 40.0), pt(64.0, 10.0), stroke(tint(violet(), 0.8), 5.0))
+    } else if which == 1u64 {
+        for i in 0..4u64 {
+            let x = 8.0 + i.to_f32() * 16.0
+            c.line(pt(x, 2.0), pt(x + 10.0, 42.0), stroke(tint(cyan(), 0.65), 1.5))
+        }
+        c.line(pt(2.0, 14.0), pt(66.0, 28.0), stroke(tint(amber(), 0.8), 1.5))
+        c.line(pt(2.0, 30.0), pt(66.0, 16.0), stroke(tint(amber(), 0.6), 1.5))
+        c.tri_solid(pt(48.0, 4.0), pt(64.0, 6.0), pt(56.0, 18.0), tint(amber(), 0.9), 0u32)
+    } else if which == 2u64 {
+        let m = pt(34.0, 22.0)
+        c.ring(m, 17.0, 0.0, TAU, 1.0, stroke(tint(cyan(), 0.5), 1.5))
+        c.arc(m, 12.0, -0.4, 3.2, stroke(tint(mint(), 0.9), 3.0))
+        c.arc(m, 7.0, 0.4, 5.4, stroke(tint(pink(), 0.9), 3.0))
+        c.arc(m, 2.0, 0.0, TAU, stroke(tint(amber(), 1.0), 6.0))
+    } else if which == 3u64 {
+        let m = pt(34.0, 22.0)
+        c.ring(m, 8.0, 0.0, TAU, 1.0, stroke(tint(paper(), 0.25), 1.0))
+        c.ring(m, 14.0, 0.0, TAU, 1.0, stroke(tint(paper(), 0.2), 1.0))
+        c.ring(m, 19.0, 0.0, TAU, 1.0, stroke(tint(paper(), 0.15), 1.0))
+        c.arc(m, 3.0, 0.0, TAU, stroke(tint(amber(), 1.0), 5.0))
+        c.arc(m, 14.0, 0.8, 0.96, stroke(tint(coral(), 1.0), 5.0))
+        c.arc(m, 19.0, 3.2, 3.34, stroke(tint(cyan(), 1.0), 4.0))
+    } else if which == 4u64 {
+        c.tri_solid(pt(2.0, 42.0), pt(22.0, 8.0), pt(44.0, 42.0), tint(coral(), 0.9), 0u32)
+        c.tri_solid(pt(24.0, 42.0), pt(46.0, 14.0), pt(66.0, 42.0), tint(violet(), 0.85), 0u32)
+        c.tri_solid(pt(22.0, 8.0), pt(46.0, 14.0), pt(34.0, 42.0), tint(amber(), 0.8), 0u32)
+    } else {
+        c.arc(pt(52.0, 10.0), 4.0, 0.0, TAU, stroke(tint(amber(), 1.0), 6.0))
+        c.tri_solid(pt(0.0, 42.0), pt(22.0, 20.0), pt(48.0, 42.0), tint(coral(), 0.9), 0u32)
+        c.tri_solid(pt(28.0, 42.0), pt(48.0, 26.0), pt(68.0, 42.0), tint(amber(), 0.85), 0u32)
+        c.arc(pt(12.0, 10.0), 1.0, 0.0, TAU, stroke(tint(paper(), 0.8), 2.0))
+    }
+}
+
+/// Shell palette: the framed artworks stay constant, the chrome follows light/dark.
+fn app_bg(dark: bool) -> ui.Color {
+    if dark { col(11, 14, 21) } else { col(240, 237, 231) }
+}
+fn panel_bg(dark: bool) -> ui.Color {
+    if dark { col(20, 25, 35) } else { col(252, 250, 247) }
+}
+fn panel_line(dark: bool) -> ui.Color {
+    if dark { col(42, 51, 68) } else { col(220, 213, 203) }
+}
+fn ink(dark: bool) -> ui.Color {
+    if dark { col(243, 246, 251) } else { col(24, 27, 34) }
+}
+fn muted(dark: bool) -> ui.Color {
+    if dark { col(148, 160, 182) } else { col(101, 106, 118) }
+}
+fn accent(dark: bool) -> ui.Color {
+    if dark { col(122, 190, 255) } else { col(24, 94, 196) }
+}
+fn accent_soft(dark: bool) -> ui.Color {
+    if dark { tint(accent(true), 0.15) } else { tint(accent(false), 0.10) }
+}
+fn hover_fill(dark: bool) -> ui.Color {
+    if dark { col(27, 34, 48) } else { col(240, 235, 227) }
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let kt: ui.tokens.Theme = if s.dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
+    let text_ink = ink(s.dark)
+    let text_muted = muted(s.dark)
+    let accent_ink = accent(s.dark)
+
+    let root = v.style(ui.Style { bg: .Some(app_bg(s.dark)), pad: ui.Insets.all(24.0) })
+    let title_st = v.style(ui.Style { font: ui.Font.sized(24.0, ui.FACE_SEMIBOLD), color: .Some(text_ink) })
+    let subtitle_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_MEDIUM), color: .Some(text_muted) })
+    let h1_st = v.style(ui.Style { font: ui.Font.sized(22.0, ui.FACE_SEMIBOLD), color: .Some(text_ink) })
+    let body_st = v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_REGULAR), color: .Some(text_ink) })
+    let meta_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_MEDIUM), color: .Some(text_muted) })
+    let small_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(text_muted) })
+    let section_st = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD), color: .Some(text_ink) })
+    let item_title_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(text_ink) })
+    let item_meta_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_MEDIUM), color: .Some(text_muted) })
+    let liked_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD), color: .Some(accent_ink) })
+    let logo_st = v.style(ui.Style { bg: .Some(col(122, 190, 255)), radius: 10.0, corners: .Squircle })
+    let logo_glyph_st = v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_BOLD), color: .Some(col(10, 18, 32)) })
+    let stage_st = v.style(ui.Style {
+        radius: 18.0
+        bg: .Some(panel_bg(s.dark))
+        border_w: 1.0
+        border: .Some(panel_line(s.dark))
+        clip_children: true
+    })
+    let side_st = v.style(ui.Style {
+        radius: 18.0
+        bg: .Some(panel_bg(s.dark))
+        border_w: 1.0
+        border: .Some(panel_line(s.dark))
+        pad: ui.Insets.all(14.0)
+    })
+
+    v.col("root", ui.Box { h: .Fill, gap: 14.0, style: root }) { mut v =>
+        v.key(ui.KeyIn.Char { ch: 'q' }, ui.Mods {}, .Quit)
+        v.key(ui.KeyIn.Char { ch: 't' }, ui.Mods {}, .ToggleTheme)
+        v.key(ui.KeyIn.Char { ch: 'l' }, ui.Mods {}, .ToggleLike)
+        v.key(ui.KeyIn.Char { ch: '1' }, ui.Mods {}, .Filter(0u64))
+        v.key(ui.KeyIn.Char { ch: '2' }, ui.Mods {}, .Filter(1u64))
+        v.key(ui.KeyIn.Char { ch: '3' }, ui.Mods {}, .Filter(2u64))
+        v.key(ui.KeyIn.Char { ch: '4' }, ui.Mods {}, .Filter(3u64))
+        v.key(ui.KeyIn.Left, ui.Mods {}, .Prev)
+        v.key(ui.KeyIn.Right, ui.Mods {}, .Next)
+
+        // Header: brand mark, title, category tabs and theme toggle.
+        v.row("header", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+            v.stack("mark", ui.Box { w: .Fixed(36.0), h: .Fixed(36.0), style: logo_st, align: .Center, justify: .Center }) { mut v =>
+                v.text("glyph", "bg", logo_glyph_st)
+            }
+            v.col("brand", ui.Box { w: .Hug, h: .Hug, gap: 1.0 }) { mut v =>
+                v.text("title", "Blood Gallery", title_st)
+                v.text("subtitle", "six generative works · one native GPU window", subtitle_st)
+            }
+            v.space()
+            ui.kit.tabs(mut v, "filters", FILTER_LABELS, s.filter, .Pill, kt, |i| .Filter(i))
+            ui.kit.button(mut v, "theme", if s.dark { "Light mode" } else { "Dark mode" }, ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, kt, .ToggleTheme)
+        }
+
+        // Main area: featured artwork on the left, collection on the right.
+        v.row("main", ui.Box { h: .Fill, gap: 16.0 }) { mut v =>
+            v.col("stage", ui.Box { w: .Fill, h: .Fill, style: stage_st, pad: ui.Insets.all(18.0), gap: 10.0 }) { mut v =>
+                let art_st = v.style(ui.Style { radius: 14.0, clip_children: true, bg: .Some(col(10, 12, 24)) })
+                v.canvas_static_styled("art", ui.Size { w: 600.0, h: 300.0 }, art_st) { mut c =>
+                    paint_art(s.selected, mut c)
+                }
+                v.row("meta", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                    v.col("titles", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                        v.text("name", TITLES[s.selected], h1_st)
+                        v.text("byline", "No. ${s.selected + 1u64} · ${TAGS[s.selected]} · ${MEDIA[s.selected]}", meta_st)
+                    }
+                    ui.kit.badge(mut v, "tag", TAGS[s.selected], .Accent, kt)
+                }
+                v.text("blurb", BLURBS[s.selected], body_st)
+                v.row("actions", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                    let liked = s.liked[s.selected]
+                    ui.kit.button(mut v, "like", if liked { "Liked" } else { "Like this work" }, ui.kit.ButtonStyle { kind: if liked { .Secondary } else { .Primary }, size: .Md }, kt, .ToggleLike)
+                    v.text("likes", "${liked_count(s.liked)} of 6 liked", meta_st)
+                    v.space()
+                    ui.kit.button(mut v, "prev", "Prev", ui.kit.ButtonStyle { kind: .Ghost, size: .Md }, kt, .Prev)
+                    ui.kit.button(mut v, "next", "Next", ui.kit.ButtonStyle { kind: .Ghost, size: .Md }, kt, .Next)
+                }
+            }
+
+            v.col("collection", ui.Box { w: .Fixed(292.0), h: .Fill, style: side_st, gap: 8.0 }) { mut v =>
+                v.row("colhead", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                    v.text("coltitle", "Collection", section_st)
+                    v.space()
+                    ui.kit.badge(mut v, "count", "${visible_count(s.filter)} works", .Neutral, kt)
+                }
+                for i in 0..COUNT {
+                    if visible(i, s.filter) {
+                        let picked = i == s.selected
+                        let row_style = v.style(ui.Style {
+                            radius: 12.0
+                            bg: .Some(if picked { accent_soft(s.dark) } else { ui.Color.clear() })
+                            hover_bg: .Some(hover_fill(s.dark))
+                            pressed_bg: .Some(accent_soft(s.dark))
+                            border_w: if picked { 1.0 } else { 0.0 }
+                            border: .Some(tint(accent_ink, 0.55))
+                            pad: ui.Insets.xy(8.0, 7.0)
+                        })
+                        v.row("item${i}", ui.Box { w: .Fill, h: .Fixed(58.0), style: row_style, gap: 10.0, align: .Center }) { mut v =>
+                            v.on_click(.Select(i))
+                            let th_st = v.style(ui.Style { radius: 8.0, clip_children: true, bg: .Some(thumb_bg(i)) })
+                            v.canvas_static_styled("thumb${i}", ui.Size { w: 68.0, h: 44.0 }, th_st) { mut c =>
+                                paint_thumb(i, mut c)
+                            }
+                            v.col("info${i}", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                                v.text("t${i}", TITLES[i], item_title_st)
+                                v.text("m${i}", "${TAGS[i]} · ${MEDIA[i]}", item_meta_st)
+                            }
+                            if s.liked[i] {
+                                v.text("liked${i}", "Liked", liked_st)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Footer: shortcut hints and live counters.
+        v.row("footer", ui.Box { align: .Center }) { mut v =>
+            v.text("hints", "Left/Right browse · 1-4 filter · L like · T theme · Q quit", small_st)
+            v.space()
+            v.text("status", "${visible_count(s.filter)} shown · ${liked_count(s.liked)} liked", small_st)
+        }
+    }
+}
+
+pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match msg {
+        .Select(i) => {
+            if i < COUNT && visible(i, s.filter) { s.selected = i }
+        }
+        .Like(i) => {
+            if i < COUNT { s.liked[i] = !s.liked[i] }
+        }
+        .ToggleLike => s.liked[s.selected] = !s.liked[s.selected]
+        .Filter(f) => {
+            s.filter = f
+            if f > 3u64 { s.filter = 0u64 }
+            if !visible(s.selected, s.filter) { s.selected = first_visible(s.filter) }
+        }
+        .ToggleTheme => s.dark = !s.dark
+        .Next => s.selected = next_visible(s.selected, s.filter, true)
+        .Prev => s.selected = next_visible(s.selected, s.filter, false)
+        .Quit => cmds.quit()
+    }
+    move cmds
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost } { ui.run("Blood Gallery", W, H, State {}, draw, on) }
+}

@@ -1,0 +1,196 @@
+/// media_index: inventory a media folder, write JSON/CSV, and flag content duplicates.
+///
+/// Try it:
+///   blood run -- <dir>
+///   blood run -- <dir> --format csv --out inventory.csv
+namespace media_index
+
+/// One scanned file and its content fingerprint (BLAKE2b-512, lowercase hex).
+@derive(std.Json)
+pub struct FileRecord {
+    pub path: str,
+    pub name: str,
+    pub ext: str,
+    pub kind: str,
+    pub size: u64,
+    pub digest: str,
+}
+
+/// Two or more files with the same content digest.
+@derive(std.Json)
+pub struct DuplicateGroup {
+    pub digest: str,
+    pub size: u64,
+    pub paths: Vec<str>,
+}
+
+/// The full scan result.
+@derive(std.Json)
+pub struct Report {
+    pub root: str,
+    pub files: Vec<FileRecord>,
+    pub duplicates: Vec<DuplicateGroup>,
+    /// Child directories, and files we could not read, that `files` does not cover.
+    pub skipped: Vec<str>,
+}
+
+/// Raised when `--format` is neither `json` nor `csv`.
+@derive(std.Show)
+pub struct UnknownFormat {
+    format: str,
+}
+
+/// `media-index DIR [-f json|csv] [-o FILE]`.
+@derive(cli.Command)
+@cli.Command(
+    name: "media-index",
+    about: "Inventory a media folder and flag duplicate files by content hash",
+    version: "0.1.0",
+)
+pub struct Args {
+    @cli.Command(positional: true, help: "Directory to scan")
+    dir: str,
+    @cli.Command(short: "f", help: "Output format: json or csv", default: "json")
+    format: str,
+    @cli.Command(short: "o", help: "Write the inventory to FILE instead of stdout")
+    out: Option<str>,
+}
+
+/// Classifies a file extension (without the dot, any case) into a rough media kind.
+pub fn kind_of(ext: str) -> str {
+    let e = std.text.lower(ext)
+    if e == "mp4" || e == "mkv" || e == "mov" || e == "avi" || e == "webm" || e == "m4v"
+        || e == "flv" || e == "wmv" || e == "mpg" || e == "mpeg" || e == "ts" {
+        "video"
+    } else if e == "mp3" || e == "flac" || e == "wav" || e == "ogg" || e == "opus"
+        || e == "m4a" || e == "aac" || e == "wma" {
+        "audio"
+    } else if e == "jpg" || e == "jpeg" || e == "png" || e == "gif" || e == "webp"
+        || e == "bmp" || e == "tiff" || e == "heic" || e == "avif" || e == "svg" {
+        "image"
+    } else if e == "srt" || e == "vtt" || e == "ass" || e == "ssa" || e == "sub"
+        || e == "idx" || e == "lrc" {
+        "subtitle"
+    } else {
+        "other"
+    }
+}
+
+/// Reads a file, turning an I/O failure into `.None` so one bad file does not abort the scan.
+fn read_optional(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read(path)?) } catch { std.sys.IoError { .. } => .None }
+}
+
+/// Scans `root` and builds the inventory. Deterministic: walk order is sorted by name.
+pub fn scan_tree(root: str) -> Report needs { std.sys.Fs } fails { std.sys.IoError } {
+    let std.fs_ops.WalkReport { entries, skipped } = std.fs_ops.walk_dir_report(root)?
+    let files = Vec<FileRecord>.new()
+    for entry in entries {
+        if !entry.is_dir {
+            match read_optional(entry.path) {
+                .Some(data) => {
+                    let digest = std.enc.hex_str(std.crypto.blake2b_512(data))
+                    let ext = std.text.lower(std.path.extension(entry.path) ?? "")
+                    let name = std.path.file_name(entry.path) ?? entry.path.clone()
+                    let rel = std.path.relative_in(std.path.host_flavor(), root, entry.path)
+                    files.push(FileRecord {
+                        path: rel,
+                        name,
+                        ext,
+                        kind: kind_of(ext),
+                        size: data.len(),
+                        digest,
+                    })
+                }
+                .None => skipped.push(entry.path.clone()),
+            }
+        }
+    }
+    let duplicates = duplicate_groups(files)
+    Report { root: root.clone(), files, duplicates, skipped }
+}
+
+/// Groups files by digest, keeping only groups with two or more members.
+pub fn duplicate_groups(files: Vec<FileRecord>) -> Vec<DuplicateGroup> {
+    let groups = Vec<DuplicateGroup>.new()
+    for f in files {
+        let placed = false
+        for g in mut groups {
+            if g.digest == f.digest {
+                g.paths.push(f.path.clone())
+                placed = true
+            }
+        }
+        if !placed {
+            groups.push(DuplicateGroup {
+                digest: f.digest.clone(),
+                size: f.size,
+                paths: [f.path.clone()],
+            })
+        }
+    }
+    groups.filter { g => g.paths.len() > 1 }
+}
+
+/// One CSV field, RFC 4180 quoted when it contains a comma, quote, CR or LF.
+fn csv_field(s: str) -> str {
+    if s.contains(",") || s.contains("\"") || s.contains("\n") || s.contains("\r") {
+        "\"${s.replace("\"", "\"\"")}\""
+    } else {
+        s.clone()
+    }
+}
+
+/// The file inventory as CSV (one row per file; duplicates share a digest).
+pub fn to_csv(r: Report) -> str {
+    let lines = Vec<str>.new()
+    lines.push("path,name,ext,kind,size,digest")
+    for f in r.files {
+        lines.push("${csv_field(f.path)},${csv_field(f.name)},${csv_field(f.ext)},${csv_field(f.kind)},${f.size},${f.digest}")
+    }
+    lines.push("")
+    std.text.join(lines, "\n")
+}
+
+/// Encodes the report in the requested format.
+pub fn render(r: Report, format: str) -> str fails { UnknownFormat } {
+    if format == "json" {
+        std.json.encode_pretty(r)
+    } else if format == "csv" {
+        to_csv(r)
+    } else {
+        fail UnknownFormat { format: format.clone() }
+    }
+}
+
+/// Runs one CLI invocation.
+pub fn run(args: Args) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, UnknownFormat } {
+    if args.format != "json" && args.format != "csv" {
+        fail UnknownFormat { format: args.format.clone() }
+    }
+    let report = scan_tree(args.dir)?
+    let text = render(report, args.format)?
+    match args.out {
+        .Some(path) => std.sys.write_text(path, text)?,
+        .None => std.sys.Stdio.write_out(text)?,
+    }
+}
+
+/// Entry point: parse argv, run, or report usage/errors with an exit code.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    try {
+        let args = cli.parse<Args>(std.os.args())?
+        run(args)?
+        0
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("media-index: filesystem error")
+            1
+        },
+        UnknownFormat { format } => {
+            std.sys.Stdio.eprintln("media-index: unknown format '$format' (expected json or csv)")
+            1
+        },
+        u => cli.report(u),
+    }
+}

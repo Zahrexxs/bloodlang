@@ -1,0 +1,109 @@
+namespace media_index
+
+test "kind_of classifies common media extensions" {
+    assert kind_of("mp4") == "video"
+    assert kind_of("MKV") == "video"
+    assert kind_of("flac") == "audio"
+    assert kind_of("png") == "image"
+    assert kind_of("srt") == "subtitle"
+    assert kind_of("txt") == "other"
+}
+
+test "scan groups duplicates and classifies files" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("media/sub")?
+        std.sys.write_text("media/a.mp4", "same-bytes")?
+        std.sys.write_text("media/sub/b.mkv", "same-bytes")?
+        std.sys.write_text("media/c.srt", "subtitle")?
+        std.sys.write_text("media/notes.txt", "same-bytes")?
+        let report = scan_tree("media")?
+        assert report.files.len() == 4
+        assert report.duplicates.len() == 1
+        assert report.duplicates[0].paths.len() == 3
+        assert report.duplicates[0].digest == std.enc.hex_str(std.crypto.blake2b_512(std.bytes.of_str("same-bytes")))
+        let videos: u64 = 0
+        let subtitles: u64 = 0
+        let saw_nested = false
+        for f in report.files {
+            if f.kind == "video" { videos = videos + 1 }
+            if f.kind == "subtitle" { subtitles = subtitles + 1 }
+            if f.path == "sub/b.mkv" { saw_nested = true }
+        }
+        assert videos == 2
+        assert subtitles == 1
+        assert saw_nested
+    }
+}
+
+test "to_csv quotes fields and ends with a newline" {
+    let r = Report {
+        root: "media",
+        files: [
+            FileRecord {
+                path: "a,b.mp4",
+                name: "a,\"b\".mp4",
+                ext: "mp4",
+                kind: "video",
+                size: 3,
+                digest: "ff",
+            },
+        ],
+        duplicates: [],
+        skipped: [],
+    }
+    let csv = to_csv(r)
+    assert csv.starts_with("path,name,ext,kind,size,digest\n")
+    assert csv.contains("\"a,b.mp4\"")
+    assert csv.contains("\"a,\"\"b\"\".mp4\"")
+    assert csv.contains(",3,ff\n")
+}
+
+test "render json is pretty and contains records" {
+    let r = Report { root: "media", files: [], duplicates: [], skipped: ["locked"] }
+    let out = render(r, "json")?
+    assert out.contains("\"root\": \"media\"")
+    assert out.contains("\"skipped\"")
+    assert out.contains("locked")
+}
+
+test "render rejects unknown formats" {
+    let r = Report { root: "", files: [], duplicates: [], skipped: [] }
+    let rejected = try {
+        let _ = render(r, "xml")?
+        false
+    } catch { UnknownFormat { .. } => true }
+    assert rejected
+}
+
+test "cli parses dir and flags" {
+    let a = cli.parse<Args>(["media", "-f", "csv", "-o", "out.csv"])?
+    assert a.dir == "media"
+    assert a.format == "csv"
+    match a.out {
+        .Some(p) => assert p == "out.csv",
+        .None => assert false,
+    }
+    let b = cli.parse<Args>(["media"])?
+    assert b.format == "json"
+    assert b.out is .None
+}
+
+test "csv_field quotes exactly when needed and unquotes back" (seed: u64, mut t: std.Tape) {
+    let s = t.utf8(t.pick(24))
+    let out = csv_field(s)
+    let special = s.contains(",") || s.contains("\"") || s.contains("\n") || s.contains("\r")
+    if special {
+        assert out.starts_with("\"")
+        assert out.ends_with("\"")
+        let inner = out[1..out.len() - 1].clone()
+        assert inner.replace("\"\"", "\"") == s
+    } else {
+        assert out == s
+    }
+}
+
+test "kind_of ignores extension case" (seed: u64, mut t: std.Tape) {
+    let exts = ["mp4", "mp3", "png", "srt", "bin"]
+    let e = exts[t.pick(exts.len())]
+    assert kind_of(e) == kind_of(std.text.upper(e))
+}
