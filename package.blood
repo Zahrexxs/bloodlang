@@ -1,6 +1,6 @@
 Package {
     name: "media_index"
-    version: "0.1.0"
+    version: "0.2.0"
     entry: "media_index.main"
     caps: [.Fs, .Stdio, .Env]
 }

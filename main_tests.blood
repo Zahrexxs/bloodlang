@@ -1,5 +1,33 @@
 namespace media_index
 
+fn default_args() -> Args {
+    Args {
+        dir: "media",
+        format: "json",
+        out: .None,
+        kind: .None,
+        ext: .None,
+        min_size: 0,
+        duplicates_only: false,
+        fail_on_duplicates: false,
+    }
+}
+
+fn sample_report() -> Report {
+    Report {
+        root: "media",
+        files: [
+            FileRecord { path: "a.mp4", name: "a.mp4", ext: "mp4", kind: "video", size: 10, digest: "aa" },
+            FileRecord { path: "b.mkv", name: "b.mkv", ext: "mkv", kind: "video", size: 10, digest: "aa" },
+            FileRecord { path: "c.png", name: "c.png", ext: "png", kind: "image", size: 20, digest: "bb" },
+            FileRecord { path: "d.png", name: "d.png", ext: "png", kind: "image", size: 20, digest: "bb" },
+            FileRecord { path: "e.srt", name: "e.srt", ext: "srt", kind: "subtitle", size: 5, digest: "cc" },
+        ],
+        duplicates: [],
+        skipped: [],
+    }
+}
+
 test "kind_of classifies common media extensions" {
     assert kind_of("mp4") == "video"
     assert kind_of("MKV") == "video"
@@ -106,4 +134,199 @@ test "kind_of ignores extension case" (seed: u64, mut t: std.Tape) {
     let exts = ["mp4", "mp3", "png", "srt", "bin"]
     let e = exts[t.pick(exts.len())]
     assert kind_of(e) == kind_of(std.text.upper(e))
+}
+
+test "human_size formats binary units" {
+    assert human_size(0) == "0 B"
+    assert human_size(1023) == "1023 B"
+    assert human_size(1024) == "1.0 KiB"
+    assert human_size(1536) == "1.5 KiB"
+    assert human_size(1024 * 1024) == "1.0 MiB"
+    assert human_size(10 * 1024 * 1024 + 512 * 1024) == "10.5 MiB"
+}
+
+test "apply_filters filters by kind, extension, and min size" {
+    let by_kind = apply_filters(sample_report(), Filters {
+        kinds: ["video"], exts: [], min_size: 0, duplicates_only: false,
+    })
+    assert by_kind.files.len() == 2
+    assert by_kind.duplicates.len() == 1
+    assert by_kind.duplicates[0].digest == "aa"
+
+    let by_ext = apply_filters(sample_report(), Filters {
+        kinds: [], exts: ["png"], min_size: 0, duplicates_only: false,
+    })
+    assert by_ext.files.len() == 2
+    assert by_ext.duplicates.len() == 1
+    assert by_ext.duplicates[0].digest == "bb"
+
+    let by_size = apply_filters(sample_report(), Filters {
+        kinds: [], exts: [], min_size: 10, duplicates_only: false,
+    })
+    assert by_size.files.len() == 4
+    assert by_size.duplicates.len() == 2
+
+    let none = apply_filters(sample_report(), Filters {
+        kinds: [], exts: [], min_size: 1000, duplicates_only: false,
+    })
+    assert none.files.len() == 0
+    assert none.duplicates.len() == 0
+}
+
+test "duplicates_only keeps only files in duplicate groups" {
+    let filtered = apply_filters(sample_report(), Filters {
+        kinds: [], exts: [], min_size: 0, duplicates_only: true,
+    })
+    assert filtered.files.len() == 4
+    assert filtered.duplicates.len() == 2
+    for f in filtered.files {
+        assert f.path != "e.srt"
+    }
+    let no_dups = apply_filters(sample_report(), Filters {
+        kinds: ["subtitle"], exts: [], min_size: 0, duplicates_only: true,
+    })
+    assert no_dups.files.len() == 0
+    assert no_dups.duplicates.len() == 0
+}
+
+test "render_summary reports totals, kinds, duplicates, and skipped paths" {
+    let r = Report {
+        root: "media",
+        files: [
+            FileRecord { path: "a.mp4", name: "a.mp4", ext: "mp4", kind: "video", size: 10, digest: "aaaaaaaaaaaa1234" },
+            FileRecord { path: "b.mkv", name: "b.mkv", ext: "mkv", kind: "video", size: 10, digest: "aaaaaaaaaaaa1234" },
+            FileRecord { path: "c.png", name: "c.png", ext: "png", kind: "image", size: 1536, digest: "bb" },
+            FileRecord { path: "d.srt", name: "d.srt", ext: "srt", kind: "subtitle", size: 5, digest: "cc" },
+        ],
+        duplicates: [
+            DuplicateGroup { digest: "aaaaaaaaaaaa1234", size: 10, paths: ["a.mp4", "b.mkv"] },
+        ],
+        skipped: ["locked.bin"],
+    }
+    let s = render_summary(r)
+    assert s.contains("Files: 4 (1.5 KiB)")
+    assert s.contains("Kinds: video 2 (20 B), image 1 (1.5 KiB), subtitle 1 (5 B)")
+    assert s.contains("Duplicates: 1 group(s), 2 file(s), 10 B wasted")
+    assert s.contains("1. 10 B x 2 (wasted 10 B) aaaaaaaaaaaa")
+    assert s.contains("- b.mkv")
+    assert s.contains("Skipped: 1")
+    assert s.contains("- locked.bin")
+}
+
+test "render_table prints aligned rows and empty notice" {
+    let r = Report {
+        root: "media",
+        files: [
+            FileRecord { path: "long-name.mp4", name: "long-name.mp4", ext: "mp4", kind: "video", size: 1024, digest: "0123456789abcdef" },
+            FileRecord { path: "a.png", name: "a.png", ext: "png", kind: "image", size: 5, digest: "ff" },
+        ],
+        duplicates: [],
+        skipped: [],
+    }
+    let table = render_table(r)
+    assert table.contains("Scanned: media - 2 file(s), 1.0 KiB, 0 duplicate group(s), 0 B wasted, 0 skipped")
+    assert table.contains("PATH")
+    assert table.contains("long-name.mp4")
+    assert table.contains("1.0 KiB")
+    assert table.contains("0123456789ab")
+    let empty = render_table(Report { root: "media", files: [], duplicates: [], skipped: [] })
+    assert empty.contains("(no files matched)")
+}
+
+test "render supports summary and table" {
+    let r = Report { root: "media", files: [], duplicates: [], skipped: [] }
+    let summary = render(r, "summary")?
+    assert summary.contains("Scanned: media")
+    let table = render(r, "table")?
+    assert table.contains("(no files matched)")
+}
+
+test "filters_from_args normalizes lists and rejects bad values" {
+    let a = default_args()
+    a.kind = .Some("VIDEO, image")
+    a.ext = .Some(".MP4, .JPG")
+    a.min_size = 1024
+    a.duplicates_only = true
+    let f = filters_from_args(a)?
+    assert f.kinds.len() == 2
+    assert f.kinds[0] == "video"
+    assert f.kinds[1] == "image"
+    assert f.exts.len() == 2
+    assert f.exts[0] == "mp4"
+    assert f.exts[1] == "jpg"
+    assert f.min_size == 1024
+    assert f.duplicates_only
+
+    let bad_kind = default_args()
+    bad_kind.kind = .Some("bogus")
+    let rejected = try {
+        let _ = filters_from_args(bad_kind)?
+        false
+    } catch { BadOption { .. } => true }
+    assert rejected
+
+    let bad_ext = default_args()
+    bad_ext.ext = .Some(".")
+    let rejected_ext = try {
+        let _ = filters_from_args(bad_ext)?
+        false
+    } catch { BadOption { .. } => true }
+    assert rejected_ext
+}
+
+test "cli parses filter flags and duplicate flags" {
+    let a = cli.parse<Args>([
+        "media", "-f", "table", "--kind", "video,audio", "--ext", ".mp4,jpg",
+        "--min-size", "1024", "--duplicates-only", "--fail-on-duplicates",
+    ])?
+    assert a.dir == "media"
+    assert a.format == "table"
+    match a.kind {
+        .Some(k) => assert k == "video,audio",
+        .None => assert false,
+    }
+    match a.ext {
+        .Some(e) => assert e == ".mp4,jpg",
+        .None => assert false,
+    }
+    assert a.min_size == 1024
+    assert a.duplicates_only
+    assert a.fail_on_duplicates
+
+    let b = cli.parse<Args>(["media"])?
+    assert b.format == "json"
+    assert b.kind is .None
+    assert b.ext is .None
+    assert b.min_size == 0
+    assert !b.duplicates_only
+    assert !b.fail_on_duplicates
+}
+
+test "run applies filters and returns exit code 3 on duplicates" {
+    provide { std.sys.MemFs } {
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Fs.make_dir_all("media")?
+            std.sys.write_text("media/a.mp4", "same")?
+            std.sys.write_text("media/b.mkv", "same")?
+            let a = default_args()
+            a.format = "summary"
+            a.kind = .Some("video")
+            a.fail_on_duplicates = true
+            let code = run(a)?
+            assert code == 3
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert out.contains("Duplicates: 1 group(s)")
+            assert out.contains("a.mp4")
+
+            std.sys.Stdio.Capture.clear_stdout()
+            let b = default_args()
+            b.format = "summary"
+            b.kind = .Some("image")
+            b.fail_on_duplicates = true
+            let code2 = run(b)?
+            assert code2 == 0
+            let out2 = std.sys.Stdio.Capture.stdout_text()?
+            assert out2.contains("Files: 0 (0 B)")
+        }
+    }
 }

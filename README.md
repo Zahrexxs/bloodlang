@@ -6,7 +6,7 @@ painted from scratch, and a media inventory CLI.
 | Project | What it is | Entry |
 | --- | --- | --- |
 | [`gallery/`](gallery/README.md) | **Blood Gallery** — native desktop app (wgpu via Blood `ui`): six generative canvas artworks, filters, likes, keyboard shortcuts, light/dark chrome | `gallery.main` |
-| `media_index` (root) | **media-index** — CLI that inventories a folder as JSON/CSV and flags duplicate files by BLAKE2b-512 hash | `media_index.main` |
+| `media_index` (root) | **media-index** — CLI that inventories a folder as JSON/CSV/summary/table, filters by kind/extension/size, and flags duplicate files by BLAKE2b-512 hash | `media_index.main` |
 
 ## Blood Gallery (native GUI)
 
@@ -28,17 +28,22 @@ tests.
 
 ## media-index (CLI)
 
-A small CLI that scans a media folder, inventories files as JSON or CSV, and flags duplicate
-files by content hash (BLAKE2b-512). Built with Blood 0.0.28.
+A small CLI that scans a media folder, inventories files as JSON, CSV, summary, or table, and
+flags duplicate files by content hash (BLAKE2b-512). Built with Blood 0.0.28.
 
 ### Usage
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"      # Blood 0.0.28 installed in ~/.blood
 
-blood run -- <DIR>                       # pretty JSON to stdout
-blood run -- <DIR> -f csv                # CSV to stdout
-blood run -- <DIR> -f csv -o inv.csv     # write to a file
+blood run -- <DIR>                       # pretty JSON to stdout (default, script-friendly)
+blood run -- <DIR> -f summary            # human summary + duplicate groups
+blood run -- <DIR> -f table              # summary + aligned file table
+blood run -- <DIR> -f csv -o inv.csv     # CSV written to a file
+
+blood run -- <DIR> --kind video,audio --ext mp4,mkv --min-size 1048576
+blood run -- <DIR> --duplicates-only
+blood run -- <DIR> --duplicates-only --fail-on-duplicates
 blood run -- --help                      # derived usage text
 blood run -- --version
 ```
@@ -47,16 +52,63 @@ Or build a native binary (no GC runtime, links only libc):
 
 ```sh
 blood build media_index.main -o media-index-native
-./media-index-native /path/to/media -f csv
+./media-index-native /path/to/media -f summary
 ```
+
+### Options
+
+| Option | Meaning |
+| --- | --- |
+| `-f, --format <FORMAT>` | `json` (default), `csv`, `summary`, or `table` |
+| `-o, --out <FILE>` | Write the result to `FILE` instead of stdout |
+| `--kind <LIST>` | Keep comma-separated kinds: `video,audio,image,subtitle,other` |
+| `--ext <LIST>` | Keep comma-separated extensions (case-insensitive, leading dot optional) |
+| `--min-size <BYTES>` | Keep only files at least this many bytes |
+| `--duplicates-only` | Keep only files that belong to a duplicate group |
+| `--fail-on-duplicates` | Exit with code `3` when duplicates are found (output is still written) |
 
 ### Output
 
 - JSON report: `root`, `files[]` (`path`, `name`, `ext`, `kind`, `size`, `digest`),
-  `duplicates[]` (`digest`, `size`, `paths`), `skipped[]` (unreadable files or unlistable dirs).
+  `duplicates[]` (`digest`, `size`, `paths`), `skipped[]` (symlinks, special files, unreadable
+  files, or unlistable dirs).
 - CSV: one row per file (`path,name,ext,kind,size,digest`), RFC 4180 quoting.
+- `summary`: file count, total size, per-kind breakdown, duplicate groups, **wasted space**
+  (extra copies beyond the first), and skipped paths.
+- `table`: the summary line plus aligned `PATH`, `KIND`, `SIZE`, `DIGEST` rows (short digest).
 - `kind` is classified from the extension: `video`, `audio`, `image`, `subtitle`, or `other`.
-- Symlinks are listed, never followed (`std.fs_ops.walk_dir_report`); walk order is deterministic.
+- Filters are applied before output; duplicate groups are recomputed from the filtered files.
+  `json` and `csv` keep their original schema, so scripts can opt into filters without changing
+  parsers.
+- Symlinks are never followed or hashed: they are listed under `skipped`. Walk order is deterministic.
+
+Example summary:
+
+```text
+Scanned: media
+Files: 3 (16 B)
+Kinds: video 2 (8 B), subtitle 1 (8 B)
+Duplicates: 1 group(s), 2 file(s), 4 B wasted
+
+Duplicate groups:
+  1. 4 B x 2 (wasted 4 B) 3fe9202b3525
+     - a.mp4
+     - sub/b.mkv
+Skipped: 0
+```
+
+### Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| `0` | Scan completed (and no duplicates if `--fail-on-duplicates` was used) |
+| `1` | Filesystem error, printed with the OS reason and path |
+| `2` | Bad CLI usage, invalid format, or invalid filter value |
+| `3` | `--fail-on-duplicates` found at least one duplicate group |
+
+Clear error examples: `media-index: No such file or directory: /path` for a missing directory,
+`media-index: Not a directory: README.md` for a file passed as the root, and unreadable files
+are listed under `skipped` instead of aborting the whole scan.
 
 ### Blood features exercised
 

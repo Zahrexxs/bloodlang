@@ -1,8 +1,11 @@
-/// media_index: inventory a media folder, write JSON/CSV, and flag content duplicates.
+/// media_index: inventory a media folder, write JSON/CSV/summary/table output,
+/// and flag content duplicates.
 ///
 /// Try it:
 ///   blood run -- <dir>
-///   blood run -- <dir> --format csv --out inventory.csv
+///   blood run -- <dir> -f summary
+///   blood run -- <dir> -f table --kind video --min-size 1048576
+///   blood run -- <dir> --duplicates-only --fail-on-duplicates
 namespace media_index
 
 /// One scanned file and its content fingerprint (BLAKE2b-512, lowercase hex).
@@ -30,30 +33,64 @@ pub struct Report {
     pub root: str,
     pub files: Vec<FileRecord>,
     pub duplicates: Vec<DuplicateGroup>,
-    /// Child directories, and files we could not read, that `files` does not cover.
+    /// Symlinks, special files, child directories, and files we could not read that `files` does not cover.
     pub skipped: Vec<str>,
 }
 
-/// Raised when `--format` is neither `json` nor `csv`.
+/// Raised when `--format` is not one of `json`, `csv`, `summary`, or `table`.
 @derive(std.Show)
 pub struct UnknownFormat {
     format: str,
 }
 
-/// `media-index DIR [-f json|csv] [-o FILE]`.
+/// Raised when `--kind` or `--ext` is empty or contains an invalid value.
+@derive(std.Show)
+pub struct BadOption {
+    message: str,
+}
+
+/// `media-index DIR [-f json|csv|summary|table] [-o FILE] [filters]`.
 @derive(cli.Command)
 @cli.Command(
     name: "media-index",
-    about: "Inventory a media folder and flag duplicate files by content hash",
-    version: "0.1.0",
+    about: "Inventory a media folder, flag duplicate files by content hash, and filter the results",
+    version: "0.2.0",
 )
 pub struct Args {
     @cli.Command(positional: true, help: "Directory to scan")
     dir: str,
-    @cli.Command(short: "f", help: "Output format: json or csv", default: "json")
+    @cli.Command(short: "f", help: "Output format: json, csv, summary, or table", default: "json")
     format: str,
     @cli.Command(short: "o", help: "Write the inventory to FILE instead of stdout")
     out: Option<str>,
+    @cli.Command(help: "Only include these kinds (comma-separated: video,audio,image,subtitle,other)")
+    kind: Option<str>,
+    @cli.Command(help: "Only include these extensions (comma-separated, e.g. mp4,jpg)")
+    ext: Option<str>,
+    @cli.Command(help: "Only include files at least this many bytes", default: "0")
+    min_size: u64,
+    @cli.Command(help: "Show only files that have duplicates")
+    duplicates_only: bool,
+    @cli.Command(help: "Exit with code 3 when any duplicate group is found")
+    fail_on_duplicates: bool,
+}
+
+/// Normalized filter settings for one scan.
+pub struct Filters {
+    pub kinds: Vec<str>,
+    pub exts: Vec<str>,
+    pub min_size: u64,
+    pub duplicates_only: bool,
+}
+
+/// Summary totals computed from a report.
+@derive(Copy)
+pub struct Stats {
+    pub files: u64,
+    pub bytes: u64,
+    pub duplicate_groups: u64,
+    pub duplicate_files: u64,
+    pub wasted_bytes: u64,
 }
 
 /// Classifies a file extension (without the dot, any case) into a rough media kind.
@@ -76,9 +113,89 @@ pub fn kind_of(ext: str) -> str {
     }
 }
 
+/// True when `kind` is one of the five media kinds.
+pub fn is_known_kind(kind: str) -> bool {
+    kind == "video" || kind == "audio" || kind == "image" || kind == "subtitle" || kind == "other"
+}
+
+fn parse_kinds(raw: Option<str>) -> Vec<str> fails { BadOption } {
+    let out = Vec<str>.new()
+    match raw {
+        .Some(text) => {
+            let parts = std.text.lower(text).split(",")
+            for part in parts {
+                let k = part.trim()
+                if !k.is_empty() {
+                    if !is_known_kind(k) {
+                        fail BadOption {
+                            message: "unknown --kind '$k' (expected video, audio, image, subtitle, or other)",
+                        }
+                    }
+                    out.push(k.clone())
+                }
+            }
+            if out.is_empty() {
+                fail BadOption { message: "--kind needs at least one value (video, audio, image, subtitle, or other)" }
+            }
+        }
+        .None => {}
+    }
+    out
+}
+
+fn parse_exts(raw: Option<str>) -> Vec<str> fails { BadOption } {
+    let out = Vec<str>.new()
+    match raw {
+        .Some(text) => {
+            let parts = std.text.lower(text).split(",")
+            for part in parts {
+                let trimmed = part.trim()
+                let e = if trimmed.starts_with(".") {
+                    trimmed[1..].clone()
+                } else {
+                    trimmed.clone()
+                }
+                if e.is_empty() {
+                    if !trimmed.is_empty() {
+                        fail BadOption { message: "empty extension in --ext '$trimmed' (example: --ext mp4,jpg)" }
+                    }
+                } else {
+                    out.push(e)
+                }
+            }
+            if out.is_empty() {
+                fail BadOption { message: "--ext needs at least one extension (example: --ext mp4,jpg)" }
+            }
+        }
+        .None => {}
+    }
+    out
+}
+
+/// Builds validated filters from the parsed CLI arguments.
+pub fn filters_from_args(args: Args) -> Filters fails { BadOption } {
+    let kinds = parse_kinds(args.kind)?
+    let exts = parse_exts(args.ext)?
+    Filters {
+        kinds,
+        exts,
+        min_size: args.min_size,
+        duplicates_only: args.duplicates_only,
+    }
+}
+
 /// Reads a file, turning an I/O failure into `.None` so one bad file does not abort the scan.
 fn read_optional(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
     try { .Some(std.sys.Fs.read(path)?) } catch { std.sys.IoError { .. } => .None }
+}
+
+/// True only for a real regular file: symlinks are never followed.
+fn is_regular_file(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.lstat(path)?.kind == std.sys.FileKind.File
+    } catch {
+        std.sys.IoError { .. } => false
+    }
 }
 
 /// Scans `root` and builds the inventory. Deterministic: walk order is sorted by name.
@@ -87,22 +204,26 @@ pub fn scan_tree(root: str) -> Report needs { std.sys.Fs } fails { std.sys.IoErr
     let files = Vec<FileRecord>.new()
     for entry in entries {
         if !entry.is_dir {
-            match read_optional(entry.path) {
-                .Some(data) => {
-                    let digest = std.enc.hex_str(std.crypto.blake2b_512(data))
-                    let ext = std.text.lower(std.path.extension(entry.path) ?? "")
-                    let name = std.path.file_name(entry.path) ?? entry.path.clone()
-                    let rel = std.path.relative_in(std.path.host_flavor(), root, entry.path)
-                    files.push(FileRecord {
-                        path: rel,
-                        name,
-                        ext,
-                        kind: kind_of(ext),
-                        size: data.len(),
-                        digest,
-                    })
+            if !is_regular_file(entry.path) {
+                skipped.push(entry.path.clone())
+            } else {
+                match read_optional(entry.path) {
+                    .Some(data) => {
+                        let digest = std.enc.hex_str(std.crypto.blake2b_512(data))
+                        let ext = std.text.lower(std.path.extension(entry.path) ?? "")
+                        let name = std.path.file_name(entry.path) ?? entry.path.clone()
+                        let rel = std.path.relative_in(std.path.host_flavor(), root, entry.path)
+                        files.push(FileRecord {
+                            path: rel,
+                            name,
+                            ext,
+                            kind: kind_of(ext),
+                            size: data.len(),
+                            digest,
+                        })
+                    }
+                    .None => skipped.push(entry.path.clone()),
                 }
-                .None => skipped.push(entry.path.clone()),
             }
         }
     }
@@ -111,7 +232,7 @@ pub fn scan_tree(root: str) -> Report needs { std.sys.Fs } fails { std.sys.IoErr
 }
 
 /// Groups files by digest, keeping only groups with two or more members.
-pub fn duplicate_groups(files: Vec<FileRecord>) -> Vec<DuplicateGroup> {
+pub fn duplicate_groups(files: [FileRecord]) -> Vec<DuplicateGroup> {
     let groups = Vec<DuplicateGroup>.new()
     for f in files {
         let placed = false
@@ -130,6 +251,237 @@ pub fn duplicate_groups(files: Vec<FileRecord>) -> Vec<DuplicateGroup> {
         }
     }
     groups.filter { g => g.paths.len() > 1 }
+}
+
+fn matches_filter(f: FileRecord, filters: Filters) -> bool {
+    if f.size < filters.min_size {
+        return false
+    }
+    if !filters.kinds.is_empty() {
+        let ok = false
+        for k in filters.kinds {
+            if f.kind == k {
+                ok = true
+            }
+        }
+        if !ok {
+            return false
+        }
+    }
+    if !filters.exts.is_empty() {
+        let ok = false
+        for e in filters.exts {
+            if f.ext == e {
+                ok = true
+            }
+        }
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+fn is_duplicate_path(path: str, groups: [DuplicateGroup]) -> bool {
+    for g in groups {
+        for p in g.paths {
+            if p == path {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Applies kind/extension/min-size filters and recomputes duplicate groups.
+/// With `duplicates_only`, keeps only files that belong to a duplicate group.
+pub fn apply_filters(report: Report, filters: Filters) -> Report {
+    let kept = Vec<FileRecord>.new()
+    for f in report.files {
+        if matches_filter(f, filters) {
+            kept.push(f.clone())
+        }
+    }
+    let duplicates = duplicate_groups(kept)
+    let final_files = if filters.duplicates_only {
+        let only = Vec<FileRecord>.new()
+        for f in kept {
+            if is_duplicate_path(f.path, duplicates) {
+                only.push(f.clone())
+            }
+        }
+        only
+    } else {
+        kept
+    }
+    Report {
+        root: report.root.clone(),
+        files: final_files,
+        duplicates,
+        skipped: report.skipped.clone(),
+    }
+}
+
+/// Computes summary totals from a report.
+pub fn compute_stats(r: Report) -> Stats {
+    let bytes: u64 = 0
+    for f in r.files {
+        bytes = bytes + f.size
+    }
+    let duplicate_files: u64 = 0
+    let wasted: u64 = 0
+    for g in r.duplicates {
+        duplicate_files = duplicate_files + g.paths.len()
+        if g.paths.len() > 1 {
+            wasted = wasted + g.size * (g.paths.len() - 1)
+        }
+    }
+    Stats {
+        files: r.files.len(),
+        bytes,
+        duplicate_groups: r.duplicates.len(),
+        duplicate_files,
+        wasted_bytes: wasted,
+    }
+}
+
+fn scaled(bytes: u64, unit: u64) -> str {
+    let whole = bytes / unit
+    let rem = bytes % unit
+    let tenths = (rem * 10 + unit / 2) / unit
+    if tenths >= 10 {
+        "${whole + 1}.0"
+    } else {
+        "$whole.$tenths"
+    }
+}
+
+/// Formats a byte count with binary units: `512 B`, `1.5 KiB`, `2.0 MiB`.
+pub fn human_size(bytes: u64) -> str {
+    if bytes < 1024 {
+        "$bytes B"
+    } else if bytes < 1024 * 1024 {
+        "${scaled(bytes, 1024)} KiB"
+    } else if bytes < 1024 * 1024 * 1024 {
+        "${scaled(bytes, 1024 * 1024)} MiB"
+    } else if bytes < 1024 * 1024 * 1024 * 1024 {
+        "${scaled(bytes, 1024 * 1024 * 1024)} GiB"
+    } else if bytes < 1024 * 1024 * 1024 * 1024 * 1024 {
+        "${scaled(bytes, 1024 * 1024 * 1024 * 1024)} TiB"
+    } else {
+        "${scaled(bytes, 1024 * 1024 * 1024 * 1024 * 1024)} PiB"
+    }
+}
+
+fn short_digest(digest: str) -> str {
+    if digest.len() > 12 {
+        digest[0..12].clone()
+    } else {
+        digest.clone()
+    }
+}
+
+fn kind_breakdown(files: [FileRecord]) -> str {
+    let kinds = ["video", "audio", "image", "subtitle", "other"]
+    let parts = Vec<str>.new()
+    for kind in kinds {
+        let count: u64 = 0
+        let bytes: u64 = 0
+        for f in files {
+            if f.kind == kind {
+                count = count + 1
+                bytes = bytes + f.size
+            }
+        }
+        if count > 0 {
+            parts.push("$kind $count (${human_size(bytes)})")
+        }
+    }
+    if parts.is_empty() {
+        "none"
+    } else {
+        std.text.join(parts, ", ")
+    }
+}
+
+/// Human-readable overview: totals, kind breakdown, duplicate groups, and skipped paths.
+pub fn render_summary(r: Report) -> str {
+    let s = compute_stats(r)
+    let lines = Vec<str>.new()
+    lines.push("Scanned: ${r.root}")
+    lines.push("Files: ${s.files} (${human_size(s.bytes)})")
+    lines.push("Kinds: ${kind_breakdown(r.files)}")
+    if s.duplicate_groups == 0 {
+        lines.push("Duplicates: 0 groups")
+    } else {
+        lines.push("Duplicates: ${s.duplicate_groups} group(s), ${s.duplicate_files} file(s), ${human_size(s.wasted_bytes)} wasted")
+        lines.push("")
+        lines.push("Duplicate groups:")
+        let index: u64 = 1
+        for g in r.duplicates {
+            let wasted = if g.paths.len() > 1 {
+                human_size(g.size * (g.paths.len() - 1))
+            } else {
+                human_size(0)
+            }
+            lines.push("  ${index}. ${human_size(g.size)} x ${g.paths.len()} (wasted ${wasted}) ${short_digest(g.digest)}")
+            for p in g.paths {
+                lines.push("     - $p")
+            }
+            index = index + 1
+        }
+    }
+    lines.push("Skipped: ${r.skipped.len()}")
+    if !r.skipped.is_empty() {
+        for p in r.skipped {
+            lines.push("  - $p")
+        }
+    }
+    lines.push("")
+    std.text.join(lines, "\n")
+}
+
+fn pad_right(s: str, width: u64) -> str {
+    let out = s.clone()
+    let len = s.len()
+    if len < width {
+        for _ in 0..(width - len) {
+            out.push(" ")
+        }
+    }
+    out
+}
+
+/// Overview plus one aligned row per file (path, kind, human size, short digest).
+pub fn render_table(r: Report) -> str {
+    let s = compute_stats(r)
+    let summary_line = "Scanned: ${r.root} - ${s.files} file(s), ${human_size(s.bytes)}, ${s.duplicate_groups} duplicate group(s), ${human_size(s.wasted_bytes)} wasted, ${r.skipped.len()} skipped"
+    let lines = Vec<str>.new()
+    lines.push(summary_line)
+    lines.push("")
+    if r.files.is_empty() {
+        lines.push("(no files matched)")
+        lines.push("")
+        return std.text.join(lines, "\n")
+    }
+    let w_path: u64 = 4
+    let w_kind: u64 = 4
+    let w_size: u64 = 4
+    let rows = Vec<(str, str, str, str)>.new()
+    for f in r.files {
+        let size = human_size(f.size)
+        let digest = short_digest(f.digest)
+        if f.path.len() > w_path { w_path = f.path.len() }
+        if f.kind.len() > w_kind { w_kind = f.kind.len() }
+        if size.len() > w_size { w_size = size.len() }
+        rows.push((f.path.clone(), f.kind.clone(), size, digest))
+    }
+    lines.push("${pad_right("PATH", w_path)}  ${pad_right("KIND", w_kind)}  ${pad_right("SIZE", w_size)}  DIGEST")
+    for row in rows {
+        lines.push("${pad_right(row.0, w_path)}  ${pad_right(row.1, w_kind)}  ${pad_right(row.2, w_size)}  ${row.3}")
+    }
+    lines.push("")
+    std.text.join(lines, "\n")
 }
 
 /// One CSV field, RFC 4180 quoted when it contains a comma, quote, CR or LF.
@@ -152,27 +504,43 @@ pub fn to_csv(r: Report) -> str {
     std.text.join(lines, "\n")
 }
 
+fn valid_format(format: str) -> bool {
+    format == "json" || format == "csv" || format == "summary" || format == "table"
+}
+
 /// Encodes the report in the requested format.
 pub fn render(r: Report, format: str) -> str fails { UnknownFormat } {
     if format == "json" {
         std.json.encode_pretty(r)
     } else if format == "csv" {
         to_csv(r)
+    } else if format == "summary" {
+        render_summary(r)
+    } else if format == "table" {
+        render_table(r)
     } else {
         fail UnknownFormat { format: format.clone() }
     }
 }
 
-/// Runs one CLI invocation.
-pub fn run(args: Args) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, UnknownFormat } {
-    if args.format != "json" && args.format != "csv" {
+/// Runs one CLI invocation and returns the process exit code (0 or 3 with `--fail-on-duplicates`).
+pub fn run(args: Args) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, UnknownFormat, BadOption } {
+    if !valid_format(args.format) {
         fail UnknownFormat { format: args.format.clone() }
     }
+    let filters = filters_from_args(args)?
     let report = scan_tree(args.dir)?
-    let text = render(report, args.format)?
+    let filtered = apply_filters(report, filters)
+    let found_duplicates = filtered.duplicates.len() > 0
+    let text = render(filtered, args.format)?
     match args.out {
         .Some(path) => std.sys.write_text(path, text)?,
         .None => std.sys.Stdio.write_out(text)?,
+    }
+    if args.fail_on_duplicates && found_duplicates {
+        3
+    } else {
+        0
     }
 }
 
@@ -181,15 +549,18 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
     try {
         let args = cli.parse<Args>(std.os.args())?
         run(args)?
-        0
     } catch {
-        std.sys.IoError { .. } => {
-            std.sys.Stdio.eprintln("media-index: filesystem error")
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("media-index: ${kind.message()}: $path")
             1
         },
         UnknownFormat { format } => {
-            std.sys.Stdio.eprintln("media-index: unknown format '$format' (expected json or csv)")
-            1
+            std.sys.Stdio.eprintln("media-index: unknown format '$format' (expected json, csv, summary, or table)")
+            2
+        },
+        BadOption { message } => {
+            std.sys.Stdio.eprintln("media-index: $message")
+            2
         },
         u => cli.report(u),
     }
