@@ -4,8 +4,10 @@
 /// Try it:
 ///   blood run -- <dir>
 ///   blood run -- <dir> -f summary
-///   blood run -- <dir> -f table --kind video --min-size 1048576
+///   blood run -- <dir> -f table --kind video --min-size 1M --max-size 100M
 ///   blood run -- <dir> --duplicates-only --fail-on-duplicates
+///   blood run -- <dir> --sort size --top-wasted 10
+///   blood run -- <dir> --size-only
 namespace media_index
 
 /// One scanned file and its content fingerprint (BLAKE2b-512, lowercase hex).
@@ -54,7 +56,7 @@ pub struct BadOption {
 @cli.Command(
     name: "media-index",
     about: "Inventory a media folder, flag duplicate files by content hash, and filter the results",
-    version: "0.2.0",
+    version: "0.3.0",
 )
 pub struct Args {
     @cli.Command(positional: true, help: "Directory to scan")
@@ -67,20 +69,35 @@ pub struct Args {
     kind: Option<str>,
     @cli.Command(help: "Only include these extensions (comma-separated, e.g. mp4,jpg)")
     ext: Option<str>,
-    @cli.Command(help: "Only include files at least this many bytes", default: "0")
-    min_size: u64,
+    @cli.Command(help: "Only include files at least this size (bytes or 1K/1M/1G; also KiB/MiB/GiB)")
+    min_size: Option<str>,
+    @cli.Command(help: "Only include files at most this size (bytes or 1K/1M/1G; also KiB/MiB/GiB)")
+    max_size: Option<str>,
+    @cli.Command(help: "Only hash duplicate-size candidates at least this size (bytes or 1K/1M/1G)")
+    min_dedup_size: Option<str>,
     @cli.Command(help: "Show only files that have duplicates")
     duplicates_only: bool,
+    @cli.Command(help: "Skip content hashing; duplicate detection is disabled")
+    size_only: bool,
     @cli.Command(help: "Exit with code 3 when any duplicate group is found")
     fail_on_duplicates: bool,
+    @cli.Command(help: "Sort files: size, name, path, or kind (default: scan order)")
+    sort: Option<str>,
+    @cli.Command(help: "Show only the N duplicate groups with the most wasted space")
+    top_wasted: Option<u64>,
 }
 
-/// Normalized filter settings for one scan.
+/// Normalized filter and presentation settings for one scan.
 pub struct Filters {
     pub kinds: Vec<str>,
     pub exts: Vec<str>,
     pub min_size: u64,
+    pub max_size: Option<u64>,
+    pub min_dedup_size: u64,
     pub duplicates_only: bool,
+    pub size_only: bool,
+    pub sort: str,
+    pub top_wasted: Option<u64>,
 }
 
 /// Summary totals computed from a report.
@@ -116,6 +133,71 @@ pub fn kind_of(ext: str) -> str {
 /// True when `kind` is one of the five media kinds.
 pub fn is_known_kind(kind: str) -> bool {
     kind == "video" || kind == "audio" || kind == "image" || kind == "subtitle" || kind == "other"
+}
+
+fn size_unit(suffix: str) -> u64 fails { BadOption } {
+    if suffix.is_empty() || suffix == "b" {
+        1
+    } else if suffix == "k" || suffix == "kb" || suffix == "kib" {
+        1024
+    } else if suffix == "m" || suffix == "mb" || suffix == "mib" {
+        1024 * 1024
+    } else if suffix == "g" || suffix == "gb" || suffix == "gib" {
+        1024 * 1024 * 1024
+    } else if suffix == "t" || suffix == "tb" || suffix == "tib" {
+        1024 * 1024 * 1024 * 1024
+    } else if suffix == "p" || suffix == "pb" || suffix == "pib" {
+        1024 * 1024 * 1024 * 1024 * 1024
+    } else {
+        fail BadOption {
+            message: "unknown size suffix '$suffix' (use e.g. 1M, 512K, 100MiB)",
+        }
+    }
+}
+
+/// Parses a human byte size: `1048576`, `1M`, `512K`, or `100MiB` (binary units).
+pub fn parse_size(text: str, flag: str) -> u64 fails { BadOption } {
+    let s = std.text.lower(text).trim()
+    if s.is_empty() {
+        fail BadOption { message: "$flag needs a size, e.g. 1M or 512K" }
+    }
+    let digits: u64 = 0
+    while digits < s.len() {
+        let b = s.byte(digits)
+        if b >= 48u8 && b <= 57u8 {
+            digits = digits + 1
+        } else {
+            break
+        }
+    }
+    if digits == 0 {
+        fail BadOption { message: "invalid size '$s' in $flag (expected digits, e.g. 1M or 512K)" }
+    }
+    let number_text = s[0..digits].clone()
+    let suffix = s[digits..].trim()
+    let unit = size_unit(suffix)?
+    let value = try {
+        std.num.parse_u64(number_text)?
+    } catch {
+        std.Overflow { .. } => fail BadOption { message: "$flag is too large" },
+        std.Malformed { .. } => fail BadOption { message: "invalid size '$s' in $flag" },
+    }
+    if value > std.u64.MAX / unit {
+        fail BadOption { message: "$flag is too large" }
+    }
+    value * unit
+}
+
+fn parse_optional_size(raw: Option<str>, flag: str) -> Option<u64> fails { BadOption } {
+    match raw {
+        .Some(text) => .Some(parse_size(text, flag)?),
+        .None => .None,
+    }
+}
+
+/// True when `sort` is one of the supported output orderings (empty means scan order).
+pub fn is_known_sort(sort: str) -> bool {
+    sort == "size" || sort == "name" || sort == "path" || sort == "kind"
 }
 
 fn parse_kinds(raw: Option<str>) -> Vec<str> fails { BadOption } {
@@ -176,11 +258,43 @@ fn parse_exts(raw: Option<str>) -> Vec<str> fails { BadOption } {
 pub fn filters_from_args(args: Args) -> Filters fails { BadOption } {
     let kinds = parse_kinds(args.kind)?
     let exts = parse_exts(args.ext)?
+    let min_size = parse_optional_size(args.min_size, "--min-size")? ?? 0
+    let max_size = parse_optional_size(args.max_size, "--max-size")?
+    match max_size {
+        .Some(max) => {
+            if max < min_size {
+                fail BadOption { message: "--max-size must be at least --min-size" }
+            }
+        }
+        .None => {}
+    }
+    let min_dedup_size = parse_optional_size(args.min_dedup_size, "--min-dedup-size")? ?? 0
+    let sort = std.text.lower(args.sort ?? "")
+    if !sort.is_empty() && !is_known_sort(sort) {
+        fail BadOption { message: "unknown --sort '$sort' (expected size, name, path, or kind)" }
+    }
+    match args.top_wasted {
+        .Some(0) => fail BadOption { message: "--top-wasted must be at least 1" },
+        _ => {}
+    }
+    if args.size_only {
+        if args.duplicates_only {
+            fail BadOption { message: "--size-only cannot be combined with --duplicates-only (no content hashes are computed)" }
+        }
+        if args.fail_on_duplicates {
+            fail BadOption { message: "--size-only cannot be combined with --fail-on-duplicates (no content hashes are computed)" }
+        }
+    }
     Filters {
         kinds,
         exts,
-        min_size: args.min_size,
+        min_size,
+        max_size,
+        min_dedup_size,
         duplicates_only: args.duplicates_only,
+        size_only: args.size_only,
+        sort,
+        top_wasted: args.top_wasted,
     }
 }
 
@@ -189,52 +303,132 @@ fn read_optional(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
     try { .Some(std.sys.Fs.read(path)?) } catch { std.sys.IoError { .. } => .None }
 }
 
-/// True only for a real regular file: symlinks are never followed.
-fn is_regular_file(path: str) -> bool needs { std.sys.Fs } {
+/// Metadata length for a real regular file, or `.None` for symlinks, special files, and errors.
+fn file_size(path: str) -> Option<u64> needs { std.sys.Fs } {
     try {
-        std.sys.Fs.lstat(path)?.kind == std.sys.FileKind.File
+        let stat = std.sys.Fs.lstat(path)?
+        if stat.kind == std.sys.FileKind.File {
+            .Some(stat.len)
+        } else {
+            .None
+        }
     } catch {
-        std.sys.IoError { .. } => false
+        std.sys.IoError { .. } => .None
     }
 }
 
-/// Scans `root` and builds the inventory. Deterministic: walk order is sorted by name.
-pub fn scan_tree(root: str) -> Report needs { std.sys.Fs } fails { std.sys.IoError } {
+/// One file discovered before content hashing.
+struct PendingFile {
+    path: str,
+    rel: str,
+    name: str,
+    ext: str,
+    kind: str,
+    size: u64,
+}
+
+/// Scans `root` with filters and two-pass duplicate detection: only files whose sizes
+/// collide with another kept file (and meet `min_dedup_size`) are read and hashed.
+/// Files that are not hashed keep an empty `digest`; `--size-only` hashes nothing.
+pub fn scan_tree_with(root: str, filters: Filters) -> Report needs { std.sys.Fs } fails { std.sys.IoError } {
     let std.fs_ops.WalkReport { entries, skipped } = std.fs_ops.walk_dir_report(root)?
-    let files = Vec<FileRecord>.new()
+    let pending = Vec<PendingFile>.new()
     for entry in entries {
-        if !entry.is_dir {
-            if !is_regular_file(entry.path) {
-                skipped.push(entry.path.clone())
-            } else {
-                match read_optional(entry.path) {
-                    .Some(data) => {
-                        let digest = std.enc.hex_str(std.crypto.blake2b_512(data))
-                        let ext = std.text.lower(std.path.extension(entry.path) ?? "")
-                        let name = std.path.file_name(entry.path) ?? entry.path.clone()
-                        let rel = std.path.relative_in(std.path.host_flavor(), root, entry.path)
-                        files.push(FileRecord {
-                            path: rel,
-                            name,
-                            ext,
-                            kind: kind_of(ext),
-                            size: data.len(),
-                            digest,
-                        })
-                    }
-                    .None => skipped.push(entry.path.clone()),
+        if entry.is_dir {
+            continue
+        }
+        match file_size(entry.path) {
+            .Some(size) => {
+                let ext = std.text.lower(std.path.extension(entry.path) ?? "")
+                let name = std.path.file_name(entry.path) ?? entry.path.clone()
+                let rel = std.path.relative_in(std.path.host_flavor(), root, entry.path)
+                let candidate = FileRecord {
+                    path: rel.clone(),
+                    name: name.clone(),
+                    ext: ext.clone(),
+                    kind: kind_of(ext),
+                    size,
+                    digest: "",
+                }
+                if matches_filter(candidate, filters) {
+                    pending.push(PendingFile { path: entry.path.clone(), rel, name, ext, kind: candidate.kind, size })
                 }
             }
+            .None => skipped.push(entry.path.clone()),
         }
+    }
+
+    let digests = std.Map<u64, str>.new()
+    let unreadable = std.Set<u64>.new()
+    if !filters.size_only {
+        let indices = Vec<u64>.new()
+        for i in 0..pending.len() {
+            indices.push(i)
+        }
+        std.sort.sort_by_key(mut indices, { i => pending[i].size })
+        let start: u64 = 0
+        loop {
+            if start >= indices.len() {
+                break
+            }
+            let size = pending[indices[start]].size
+            let end = start + 1
+            loop {
+                if end >= indices.len() {
+                    break
+                }
+                if pending[indices[end]].size != size {
+                    break
+                }
+                end = end + 1
+            }
+            if end - start > 1 && size >= filters.min_dedup_size {
+                for i in indices.slice(start, end) {
+                    match read_optional(pending[i].path) {
+                        .Some(data) => {
+                            let digest = std.enc.hex_str(std.crypto.blake2b_512(data))
+                            digests.insert(i, digest)
+                        }
+                        .None => {
+                            unreadable.insert(i)
+                            skipped.push(pending[i].path.clone())
+                        }
+                    }
+                }
+            }
+            start = end
+        }
+    }
+
+    let files = Vec<FileRecord>.new()
+    for i in 0..pending.len() {
+        if unreadable.contains(i) {
+            continue
+        }
+        let p = pending[i]
+        let digest = digests.lookup(i) ?? ""
+        files.push(FileRecord {
+            path: p.rel.clone(),
+            name: p.name.clone(),
+            ext: p.ext.clone(),
+            kind: p.kind.clone(),
+            size: p.size,
+            digest,
+        })
     }
     let duplicates = duplicate_groups(files)
     Report { root: root.clone(), files, duplicates, skipped }
 }
 
 /// Groups files by digest, keeping only groups with two or more members.
+/// Files with an empty digest were not hashed (`--size-only`, unique size, or below
+/// `--min-dedup-size`), so they never participate in duplicate detection.
 pub fn duplicate_groups(files: [FileRecord]) -> Vec<DuplicateGroup> {
     let groups = Vec<DuplicateGroup>.new()
     for f in files {
+        if f.digest.is_empty() {
+            continue
+        }
         let placed = false
         for g in mut groups {
             if g.digest == f.digest {
@@ -256,6 +450,14 @@ pub fn duplicate_groups(files: [FileRecord]) -> Vec<DuplicateGroup> {
 fn matches_filter(f: FileRecord, filters: Filters) -> bool {
     if f.size < filters.min_size {
         return false
+    }
+    match filters.max_size {
+        .Some(max) => {
+            if f.size > max {
+                return false
+            }
+        }
+        .None => {}
     }
     if !filters.kinds.is_empty() {
         let ok = false
@@ -345,6 +547,48 @@ pub fn compute_stats(r: Report) -> Stats {
     }
 }
 
+/// Extra bytes a duplicate group holds beyond its first copy.
+fn wasted_bytes(g: DuplicateGroup) -> u64 {
+    if g.paths.len() > 1 {
+        g.size * (g.paths.len() - 1)
+    } else {
+        0
+    }
+}
+
+/// Applies `--sort` to files and orders duplicate groups by wasted space when
+/// `--top-wasted` asks for a limit. Without those options, scan order is preserved.
+pub fn apply_presentation(move r: Report, filters: Filters) -> Report {
+    let files = r.files
+    if filters.sort == "size" {
+        std.sort.sort_by_key(mut files, { f => (std.u64.MAX - f.size, f.path.clone()) })
+    } else if filters.sort == "name" {
+        std.sort.sort_by_key(mut files, { f => (f.name.clone(), f.path.clone()) })
+    } else if filters.sort == "path" {
+        std.sort.sort_by_key(mut files, { f => f.path.clone() })
+    } else if filters.sort == "kind" {
+        std.sort.sort_by_key(mut files, { f => (f.kind.clone(), std.u64.MAX - f.size, f.path.clone()) })
+    }
+
+    let duplicates = r.duplicates
+    match filters.top_wasted {
+        .Some(_) => {
+            std.sort.sort_by_key(
+                mut duplicates,
+                { g => (std.u64.MAX - wasted_bytes(g), std.u64.MAX - g.size, g.digest.clone()) },
+            )
+        }
+        .None => {}
+    }
+
+    Report {
+        root: r.root,
+        files,
+        duplicates,
+        skipped: r.skipped,
+    }
+}
+
 fn scaled(bytes: u64, unit: u64) -> str {
     let whole = bytes / unit
     let rem = bytes % unit
@@ -405,7 +649,13 @@ fn kind_breakdown(files: [FileRecord]) -> str {
 }
 
 /// Human-readable overview: totals, kind breakdown, duplicate groups, and skipped paths.
-pub fn render_summary(r: Report) -> str {
+fn render_summary(r: Report) -> str {
+    render_summary_with(r, .None)
+}
+
+/// Summary rendering with an optional cap on how many duplicate groups are listed.
+/// Totals always cover every duplicate group; `top` only limits the listing.
+fn render_summary_with(r: Report, top: Option<u64>) -> str {
     let s = compute_stats(r)
     let lines = Vec<str>.new()
     lines.push("Scanned: ${r.root}")
@@ -416,9 +666,18 @@ pub fn render_summary(r: Report) -> str {
     } else {
         lines.push("Duplicates: ${s.duplicate_groups} group(s), ${s.duplicate_files} file(s), ${human_size(s.wasted_bytes)} wasted")
         lines.push("")
-        lines.push("Duplicate groups:")
+        let limit = match top {
+            .Some(n) => if n < r.duplicates.len() { n } else { r.duplicates.len() },
+            .None => r.duplicates.len(),
+        }
+        if limit < s.duplicate_groups {
+            lines.push("Duplicate groups (top $limit of ${s.duplicate_groups} by wasted space):")
+        } else {
+            lines.push("Duplicate groups:")
+        }
         let index: u64 = 1
-        for g in r.duplicates {
+        let shown = r.duplicates.slice(0, limit)
+        for g in shown {
             let wasted = if g.paths.len() > 1 {
                 human_size(g.size * (g.paths.len() - 1))
             } else {
@@ -509,7 +768,7 @@ fn valid_format(format: str) -> bool {
 }
 
 /// Encodes the report in the requested format.
-pub fn render(r: Report, format: str) -> str fails { UnknownFormat } {
+fn render(r: Report, format: str) -> str fails { UnknownFormat } {
     if format == "json" {
         std.json.encode_pretty(r)
     } else if format == "csv" {
@@ -523,16 +782,46 @@ pub fn render(r: Report, format: str) -> str fails { UnknownFormat } {
     }
 }
 
+/// Like `render`, with an optional `--top-wasted` limit: `summary` lists only the top
+/// groups (totals stay complete) and `json` includes only the top groups.
+/// `table` and `csv` have no duplicate-group listing, so the limit does not change them.
+pub fn render_with(r: Report, format: str, top: Option<u64>) -> str fails { UnknownFormat } {
+    match top {
+        .None => render(r, format)?,
+        .Some(n) => {
+            if format == "json" {
+                let limit = if n < r.duplicates.len() { n } else { r.duplicates.len() }
+                let trimmed = Report {
+                    root: r.root.clone(),
+                    files: r.files.clone(),
+                    duplicates: r.duplicates.slice(0, limit),
+                    skipped: r.skipped.clone(),
+                }
+                std.json.encode_pretty(trimmed)
+            } else if format == "csv" {
+                to_csv(r)
+            } else if format == "summary" {
+                render_summary_with(r, .Some(n))
+            } else if format == "table" {
+                render_table(r)
+            } else {
+                fail UnknownFormat { format: format.clone() }
+            }
+        }
+    }
+}
+
 /// Runs one CLI invocation and returns the process exit code (0 or 3 with `--fail-on-duplicates`).
 pub fn run(args: Args) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, UnknownFormat, BadOption } {
     if !valid_format(args.format) {
         fail UnknownFormat { format: args.format.clone() }
     }
     let filters = filters_from_args(args)?
-    let report = scan_tree(args.dir)?
+    let report = scan_tree_with(args.dir, filters)?
     let filtered = apply_filters(report, filters)
-    let found_duplicates = filtered.duplicates.len() > 0
-    let text = render(filtered, args.format)?
+    let presented = apply_presentation(filtered, filters)
+    let found_duplicates = presented.duplicates.len() > 0
+    let text = render_with(presented, args.format, filters.top_wasted)?
     match args.out {
         .Some(path) => std.sys.write_text(path, text)?,
         .None => std.sys.Stdio.write_out(text)?,

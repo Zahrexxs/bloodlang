@@ -7,9 +7,14 @@ fn default_args() -> Args {
         out: .None,
         kind: .None,
         ext: .None,
-        min_size: 0,
+        min_size: .None,
+        max_size: .None,
+        min_dedup_size: .None,
         duplicates_only: false,
+        size_only: false,
         fail_on_duplicates: false,
+        sort: .None,
+        top_wasted: .None,
     }
 }
 
@@ -25,6 +30,20 @@ fn sample_report() -> Report {
         ],
         duplicates: [],
         skipped: [],
+    }
+}
+
+fn test_filters() -> Filters {
+    Filters {
+        kinds: [],
+        exts: [],
+        min_size: 0,
+        max_size: .None,
+        min_dedup_size: 0,
+        duplicates_only: false,
+        size_only: false,
+        sort: "",
+        top_wasted: .None,
     }
 }
 
@@ -44,7 +63,7 @@ test "scan groups duplicates and classifies files" {
         std.sys.write_text("media/sub/b.mkv", "same-bytes")?
         std.sys.write_text("media/c.srt", "subtitle")?
         std.sys.write_text("media/notes.txt", "same-bytes")?
-        let report = scan_tree("media")?
+        let report = scan_tree_with("media", test_filters())?
         assert report.files.len() == 4
         assert report.duplicates.len() == 1
         assert report.duplicates[0].paths.len() == 3
@@ -146,44 +165,58 @@ test "human_size formats binary units" {
 }
 
 test "apply_filters filters by kind, extension, and min size" {
-    let by_kind = apply_filters(sample_report(), Filters {
-        kinds: ["video"], exts: [], min_size: 0, duplicates_only: false,
-    })
+    let kind_filters = test_filters()
+    kind_filters.kinds = ["video"]
+    let by_kind = apply_filters(sample_report(), kind_filters)
     assert by_kind.files.len() == 2
     assert by_kind.duplicates.len() == 1
     assert by_kind.duplicates[0].digest == "aa"
 
-    let by_ext = apply_filters(sample_report(), Filters {
-        kinds: [], exts: ["png"], min_size: 0, duplicates_only: false,
-    })
+    let ext_filters = test_filters()
+    ext_filters.exts = ["png"]
+    let by_ext = apply_filters(sample_report(), ext_filters)
     assert by_ext.files.len() == 2
     assert by_ext.duplicates.len() == 1
     assert by_ext.duplicates[0].digest == "bb"
 
-    let by_size = apply_filters(sample_report(), Filters {
-        kinds: [], exts: [], min_size: 10, duplicates_only: false,
-    })
+    let size_filters = test_filters()
+    size_filters.min_size = 10
+    let by_size = apply_filters(sample_report(), size_filters)
     assert by_size.files.len() == 4
     assert by_size.duplicates.len() == 2
 
-    let none = apply_filters(sample_report(), Filters {
-        kinds: [], exts: [], min_size: 1000, duplicates_only: false,
+    let max_filters = test_filters()
+    max_filters.max_size = .Some(10)
+    let by_max = apply_filters(sample_report(), max_filters)
+    assert by_max.files.len() == 3
+    assert by_max.duplicates.len() == 1
+    assert by_max.duplicates[0].digest == "aa"
+
+    let none = apply_filters(sample_report(), test_filters())
+    assert none.files.len() == 5
+    let high = apply_filters(sample_report(), {
+        let f = test_filters()
+        f.min_size = 1000
+        f
     })
-    assert none.files.len() == 0
-    assert none.duplicates.len() == 0
+    assert high.files.len() == 0
+    assert high.duplicates.len() == 0
 }
 
 test "duplicates_only keeps only files in duplicate groups" {
-    let filtered = apply_filters(sample_report(), Filters {
-        kinds: [], exts: [], min_size: 0, duplicates_only: true,
-    })
+    let dup_filters = test_filters()
+    dup_filters.duplicates_only = true
+    let filtered = apply_filters(sample_report(), dup_filters)
     assert filtered.files.len() == 4
     assert filtered.duplicates.len() == 2
     for f in filtered.files {
         assert f.path != "e.srt"
     }
-    let no_dups = apply_filters(sample_report(), Filters {
-        kinds: ["subtitle"], exts: [], min_size: 0, duplicates_only: true,
+    let no_dups = apply_filters(sample_report(), {
+        let f = test_filters()
+        f.kinds = ["subtitle"]
+        f.duplicates_only = true
+        f
     })
     assert no_dups.files.len() == 0
     assert no_dups.duplicates.len() == 0
@@ -245,8 +278,12 @@ test "filters_from_args normalizes lists and rejects bad values" {
     let a = default_args()
     a.kind = .Some("VIDEO, image")
     a.ext = .Some(".MP4, .JPG")
-    a.min_size = 1024
+    a.min_size = .Some("1K")
+    a.max_size = .Some("10M")
+    a.min_dedup_size = .Some("2K")
     a.duplicates_only = true
+    a.sort = .Some("SIZE")
+    a.top_wasted = .Some(3)
     let f = filters_from_args(a)?
     assert f.kinds.len() == 2
     assert f.kinds[0] == "video"
@@ -255,7 +292,17 @@ test "filters_from_args normalizes lists and rejects bad values" {
     assert f.exts[0] == "mp4"
     assert f.exts[1] == "jpg"
     assert f.min_size == 1024
+    match f.max_size {
+        .Some(n) => assert n == 10 * 1024 * 1024,
+        .None => assert false,
+    }
+    assert f.min_dedup_size == 2048
     assert f.duplicates_only
+    assert f.sort == "size"
+    match f.top_wasted {
+        .Some(n) => assert n == 3,
+        .None => assert false,
+    }
 
     let bad_kind = default_args()
     bad_kind.kind = .Some("bogus")
@@ -277,7 +324,9 @@ test "filters_from_args normalizes lists and rejects bad values" {
 test "cli parses filter flags and duplicate flags" {
     let a = cli.parse<Args>([
         "media", "-f", "table", "--kind", "video,audio", "--ext", ".mp4,jpg",
-        "--min-size", "1024", "--duplicates-only", "--fail-on-duplicates",
+        "--min-size", "1M", "--max-size", "100MiB", "--min-dedup-size", "512K",
+        "--duplicates-only", "--size-only", "--fail-on-duplicates",
+        "--sort", "path", "--top-wasted", "5",
     ])?
     assert a.dir == "media"
     assert a.format == "table"
@@ -289,17 +338,223 @@ test "cli parses filter flags and duplicate flags" {
         .Some(e) => assert e == ".mp4,jpg",
         .None => assert false,
     }
-    assert a.min_size == 1024
+    match a.min_size {
+        .Some(v) => assert v == "1M",
+        .None => assert false,
+    }
+    match a.max_size {
+        .Some(v) => assert v == "100MiB",
+        .None => assert false,
+    }
+    match a.min_dedup_size {
+        .Some(v) => assert v == "512K",
+        .None => assert false,
+    }
     assert a.duplicates_only
+    assert a.size_only
     assert a.fail_on_duplicates
+    match a.sort {
+        .Some(v) => assert v == "path",
+        .None => assert false,
+    }
+    match a.top_wasted {
+        .Some(v) => assert v == 5,
+        .None => assert false,
+    }
 
     let b = cli.parse<Args>(["media"])?
     assert b.format == "json"
     assert b.kind is .None
     assert b.ext is .None
-    assert b.min_size == 0
+    assert b.min_size is .None
+    assert b.max_size is .None
+    assert b.min_dedup_size is .None
     assert !b.duplicates_only
+    assert !b.size_only
     assert !b.fail_on_duplicates
+    assert b.sort is .None
+    assert b.top_wasted is .None
+}
+
+test "parse_size accepts bytes and binary suffixes" {
+    assert parse_size("1048576", "--min-size")? == 1048576
+    assert parse_size("1M", "--min-size")? == 1024 * 1024
+    assert parse_size("512k", "--min-size")? == 512 * 1024
+    assert parse_size("100MiB", "--min-size")? == 100 * 1024 * 1024
+    assert parse_size("2G", "--min-size")? == 2 * 1024 * 1024 * 1024
+    assert parse_size("1 T", "--min-size")? == 1024 * 1024 * 1024 * 1024
+
+    let bad_suffix = try {
+        let _ = parse_size("1Q", "--min-size")?
+        false
+    } catch { BadOption { .. } => true }
+    assert bad_suffix
+    let bad_number = try {
+        let _ = parse_size("M", "--min-size")?
+        false
+    } catch { BadOption { .. } => true }
+    assert bad_number
+}
+
+test "scan_tree_with hashes only duplicate-size candidates" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("media")?
+        std.sys.write_text("media/a.mp4", "same")?
+        std.sys.write_text("media/b.mkv", "same")?
+        std.sys.write_text("media/c.png", "unique!!!")?
+
+        let full = scan_tree_with("media", test_filters())?
+        assert full.files.len() == 3
+        assert full.duplicates.len() == 1
+        for f in full.files {
+            if f.path == "c.png" {
+                assert f.digest == ""
+            } else {
+                assert f.digest.len() == 128
+            }
+        }
+
+        let size_only = scan_tree_with("media", {
+            let f = test_filters()
+            f.size_only = true
+            f
+        })?
+        assert size_only.files.len() == 3
+        assert size_only.duplicates.len() == 0
+        for f in size_only.files {
+            assert f.digest == ""
+        }
+
+        let min_dedup = scan_tree_with("media", {
+            let f = test_filters()
+            f.min_dedup_size = 100
+            f
+        })?
+        assert min_dedup.files.len() == 3
+        assert min_dedup.duplicates.len() == 0
+    }
+}
+
+test "apply_presentation sorts files and limits duplicate groups" {
+    let r = Report {
+        root: "media",
+        files: [
+            FileRecord { path: "small.srt", name: "small.srt", ext: "srt", kind: "subtitle", size: 5, digest: "" },
+            FileRecord { path: "big.mp4", name: "big.mp4", ext: "mp4", kind: "video", size: 100, digest: "" },
+            FileRecord { path: "medium.png", name: "medium.png", ext: "png", kind: "image", size: 50, digest: "" },
+        ],
+        duplicates: [
+            DuplicateGroup { digest: "aa", size: 10, paths: ["a", "b"] },
+            DuplicateGroup { digest: "bb", size: 100, paths: ["c", "d", "e"] },
+        ],
+        skipped: [],
+    }
+
+    let by_size = apply_presentation(r.clone(), {
+        let f = test_filters()
+        f.sort = "size"
+        f
+    })
+    assert by_size.files[0].path == "big.mp4"
+    assert by_size.files[1].path == "medium.png"
+    assert by_size.files[2].path == "small.srt"
+
+    let by_name = apply_presentation(r.clone(), {
+        let f = test_filters()
+        f.sort = "name"
+        f
+    })
+    assert by_name.files[0].path == "big.mp4"
+    assert by_name.files[1].path == "medium.png"
+    assert by_name.files[2].path == "small.srt"
+
+    let top = apply_presentation(r.clone(), {
+        let f = test_filters()
+        f.top_wasted = .Some(1)
+        f
+    })
+    assert top.duplicates.len() == 2
+    assert top.duplicates[0].digest == "bb"
+
+    let unsorted = apply_presentation(r.clone(), test_filters())
+    assert unsorted.files[0].path == "small.srt"
+    assert unsorted.duplicates[0].digest == "aa"
+}
+
+test "top_wasted limits display without changing totals" {
+    let r = Report {
+        root: "media",
+        files: [
+            FileRecord { path: "a", name: "a", ext: "mp4", kind: "video", size: 10, digest: "file-a" },
+            FileRecord { path: "b", name: "b", ext: "mp4", kind: "video", size: 10, digest: "file-a" },
+            FileRecord { path: "c", name: "c", ext: "mp4", kind: "video", size: 100, digest: "file-b" },
+            FileRecord { path: "d", name: "d", ext: "mp4", kind: "video", size: 100, digest: "file-b" },
+            FileRecord { path: "e", name: "e", ext: "mp4", kind: "video", size: 100, digest: "file-b" },
+        ],
+        duplicates: [
+            DuplicateGroup { digest: "group-aa", size: 10, paths: ["a", "b"] },
+            DuplicateGroup { digest: "group-bb", size: 100, paths: ["c", "d", "e"] },
+        ],
+        skipped: [],
+    }
+    let present = apply_presentation(r, {
+        let f = test_filters()
+        f.top_wasted = .Some(1)
+        f
+    })
+    assert present.duplicates[0].digest == "group-bb"
+    assert present.duplicates[1].digest == "group-aa"
+
+    let summary = render_with(present, "summary", .Some(1))?
+    assert summary.contains("Duplicates: 2 group(s), 5 file(s), 210 B wasted")
+    assert summary.contains("Duplicate groups (top 1 of 2 by wasted space):")
+    assert summary.contains("100 B x 3")
+    assert !summary.contains("10 B x 2")
+
+    let json = render_with(present, "json", .Some(1))?
+    assert json.contains("\"group-bb\"")
+    assert !json.contains("\"group-aa\"")
+
+    let unlimited = render_with(present, "summary", .Some(99))?
+    assert unlimited.contains("Duplicates: 2 group(s)")
+    assert !unlimited.contains("top 99 of")
+    assert unlimited.contains("10 B x 2")
+}
+
+test "filters reject conflicting and invalid output options" {
+    let size_and_fail = default_args()
+    size_and_fail.size_only = true
+    size_and_fail.fail_on_duplicates = true
+    let rejected = try {
+        let _ = filters_from_args(size_and_fail)?
+        false
+    } catch { BadOption { .. } => true }
+    assert rejected
+
+    let bad_sort = default_args()
+    bad_sort.sort = .Some("mtime")
+    let rejected_sort = try {
+        let _ = filters_from_args(bad_sort)?
+        false
+    } catch { BadOption { .. } => true }
+    assert rejected_sort
+
+    let zero_top = default_args()
+    zero_top.top_wasted = .Some(0)
+    let rejected_top = try {
+        let _ = filters_from_args(zero_top)?
+        false
+    } catch { BadOption { .. } => true }
+    assert rejected_top
+
+    let bad_range = default_args()
+    bad_range.min_size = .Some("1M")
+    bad_range.max_size = .Some("512K")
+    let rejected_range = try {
+        let _ = filters_from_args(bad_range)?
+        false
+    } catch { BadOption { .. } => true }
+    assert rejected_range
 }
 
 test "run applies filters and returns exit code 3 on duplicates" {
